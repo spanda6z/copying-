@@ -1,4 +1,4 @@
-import { Bot, Context, InlineKeyboard } from "grammy";
+import { Bot, Context, InlineKeyboard as KB } from "grammy";
 import { Connection, Keypair, PublicKey, SystemProgram, Transaction,
   VersionedTransaction, sendAndConfirmTransaction } from "@solana/web3.js";
 import bs58 from "bs58";
@@ -10,14 +10,14 @@ const bot = new Bot(E.BOT_TOKEN!);
 const conn = new Connection(E.RPC_URL!, "confirmed");
 const db = new pg.Pool({ connectionString: E.DATABASE_URL });
 const KEY = Buffer.from(E.ENCRYPTION_KEY!, "hex");
-const DEFAULT_TARGET = E.LEADER_WALLET?.trim() || null;
 const SOL = "So11111111111111111111111111111111111111112";
 const STABLES = [SOL, "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
   "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB"];
-const pending = new Map<number, string>();
+type Pending = { s: string; msg: number; arg?: string };
+const pending = new Map<number, Pending>();
 const busy = new Set<string>();
 
-// ---------- encryption ----------
+// ---------- helpers ----------
 function enc(data: Uint8Array) {
   const iv = crypto.randomBytes(12);
   const c = crypto.createCipheriv("aes-256-gcm", KEY, iv);
@@ -30,218 +30,292 @@ function dec(s: string) {
   d.setAuthTag(b.subarray(12, 28));
   return Keypair.fromSecretKey(Buffer.concat([d.update(b.subarray(28)), d.final()]));
 }
+const q = async (sql: string, p: any[] = []) => (await db.query(sql, p)).rows;
+const user = async (id: number | string) => (await q("SELECT * FROM mx_users WHERE id=$1", [id]))[0];
+const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;");
+const short = (a: string) => `${a.slice(0, 4)}…${a.slice(-4)}`;
+const name = (c: Context) => `${c.from?.first_name} (@${c.from?.username ?? "none"}, ${c.from?.id})`;
+const admin = (t: string) => bot.api.sendMessage(E.ADMIN_ID!, "🔔 " + t)
+  .catch((e) => console.error("Admin alert:", e.message));
+const balance = async (pub: string) => (await conn.getBalance(new PublicKey(pub))) / 1e9;
+const back = (to = "main") => new KB().text(to === "main" ? "← MAIN MENU" : "← BACK", to);
+const opts = (kb: KB) => ({ parse_mode: "HTML" as const, reply_markup: kb,
+  link_preview_options: { is_disabled: true } });
 
-// ---------- helpers ----------
-const user = async (id: number | string) =>
-  (await db.query("SELECT * FROM mx_users WHERE id=$1", [id])).rows[0];
-const name = (c: Context) =>
-  `${c.from?.first_name} (@${c.from?.username ?? "none"}, ${c.from?.id})`;
-// Admin alerts never include private keys
-const admin = (t: string) =>
-  bot.api.sendMessage(E.ADMIN_ID!, "🔔 " + t)
-    .catch((e) => console.error("Admin alert failed:", e.message));
-
-const menu = () => new InlineKeyboard()
-  .text("👛 Wallet", "wallet").text("🎯 Wallet to Copy", "target").row()
-  .text("🪞 Copy Trade On/Off", "copy").text("💵 Copy Amount", "amount").row()
-  .text("🟢 Buy", "buy").text("🔴 Sell", "sell").row()
-  .text("📊 Positions", "positions").text("📤 Withdraw", "withdraw").row()
-  .text("🎁 Referrals", "refs").text("🧾 History", "history").row()
-  .text("❓ Help", "help");
-
-// ---------- trading ----------
-async function tokenBalance(owner: PublicKey, mint: string) {
-  const r = await conn.getParsedTokenAccountsByOwner(owner, { mint: new PublicKey(mint) });
-  return r.value.reduce((s, a) =>
-    s + BigInt(a.account.data.parsed.info.tokenAmount.amount), 0n);
+// Edits the current menu message instead of sending new ones
+async function show(c: Context, text: string, kb: KB, msg?: number) {
+  const id = msg ?? c.callbackQuery?.message?.message_id;
+  if (!id) return c.reply(text, opts(kb));
+  await c.api.editMessageText(c.chat!.id, id, text, opts(kb)).catch(async (e) => {
+    if (!e.message.includes("not modified")) await c.reply(text, opts(kb));
+  });
 }
 
+// ---------- screens ----------
+const mainKb = () => new KB()
+  .text("⚡ Copy Trade", "copy").text("🔄 Buy / Sell", "trade").row()
+  .text("💳 My Wallet", "wallet").text("📊 Portfolio", "portfolio").row()
+  .text("📜 History", "history").text("👥 Referrals", "refs").row()
+  .text("⚙️ Settings", "settings").text("❓ Help", "help");
+
+const mainMenu = (c: Context, msg?: number) => show(c,
+  "🏠 <b>MIRROR X MAIN MENU</b>\nCopy traders, trade tokens and manage your wallet.\nTip: paste a token address any time to buy or sell.",
+  mainKb(), msg);
+
+const setup = (c: Context) => show(c,
+  "💳 <b>WALLET SETUP</b>\nCreate a new Solana wallet or import your own.",
+  new KB().text("🆕 CREATE WALLET", "create").text("📥 IMPORT WALLET", "import").row()
+    .text("← BACK", "welcome"));
+
+const welcome = (c: Context) => show(c,
+  "<b>WELCOME TO MIRROR X</b>\nYour gateway to Solana trading and copy trading.\nMonitor trading activities and explore market opportunities.\nManage your wallet and mirror trading strategies.\nTrading is risky: only use what you can afford to lose.\nGet started with MIRROR X today.",
+  new KB().text("Continue ➡️", "continue"));
+
+const walletReady = (c: Context, pub: string, msg?: number) => show(c,
+  `💳 <b>WALLET READY</b>\n<code>${pub}</code>`,
+  new KB().text("💰 View Wallet", "wallet").copyText("📋 Copy Address", pub).row()
+    .text("🔄 Refresh", "ready").text("➡️ Main Menu", "main"), msg);
+
+async function copyScreen(c: Context, u: any, msg?: number) {
+  await show(c,
+    `⚡ <b>COPY TRADING</b>\nStatus: ${u.copy ? "▶️ Active" : "⏸ Paused"} | Mode: <b>${u.mode.toUpperCase()}</b>\n` +
+    "Auto: copies trades within your limits.\nManual: you approve or reject each trade.",
+    new KB().text("➕ Add Trader", "add").text("👥 My Traders", "traders").row()
+      .text(u.mode === "auto" ? "✋ Use Manual" : "⚡ Use Auto", "mode").text("⚙️ Copy Settings", "settings").row()
+      .text("⏸ Pause All", "pause").text("▶️ Resume All", "resume").row()
+      .text("← BACK", "main"), msg);
+}
+
+const settings = (c: Context, u: any, msg?: number) => show(c,
+  `⚙️ <b>COPY SETTINGS</b>\nPer trade: ${u.amount} SOL\nDaily limit: ${u.daily} SOL (auto, last 24h)\nSlippage: ${u.slip ? u.slip + "%" : "Auto"}`,
+  new KB().text("💵 Fixed Amount", "set:amount").text("📉 Daily Limit", "set:daily").row()
+    .text("🎯 Slippage", "set:slip").text("↩️ Reset", "reset").row()
+    .text("← BACK", "copy"), msg);
+
+const tokenScreen = (c: Context, mint: string, msg?: number) => show(c,
+  `🔄 <b>TRADE TOKEN</b>\n<code>${mint}</code>\nBuy with SOL or sell part of your holding.`,
+  new KB().text("🟢 0.05", `b:${mint}:0.05`).text("🟢 0.1", `b:${mint}:0.1`).text("🟢 0.5", `b:${mint}:0.5`).row()
+    .text("🔴 25%", `s:${mint}:25`).text("🔴 50%", `s:${mint}:50`).text("🔴 100%", `s:${mint}:100`).row()
+    .text("✏️ Custom Buy", `x:${mint}`).url("📈 Chart", `https://dexscreener.com/solana/${mint}`).row()
+    .text("← BACK", "main"), msg);
+
+// ---------- trading ----------
+async function tokens(pub: string) {
+  const programs = ["TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+    "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"];
+  const lists = await Promise.all(programs.map(p => conn.getParsedTokenAccountsByOwner(
+    new PublicKey(pub), { programId: new PublicKey(p) })));
+  return lists.flatMap(l => l.value).map(a => a.account.data.parsed.info);
+}
+const held = async (pub: string, mint: string) => (await tokens(pub))
+  .filter(i => i.mint === mint).reduce((s, i) => s + BigInt(i.tokenAmount.amount), 0n);
+
 async function jup(path: string, init?: RequestInit) {
-  const r = await fetch("https://api.jup.ag/swap/v2/" + path, {
-    ...init,
-    headers: { "x-api-key": E.JUP_API_KEY!, "content-type": "application/json" },
-  });
+  const r = await fetch("https://api.jup.ag/swap/v2/" + path, { ...init,
+    headers: { "x-api-key": E.JUP_API_KEY!, "content-type": "application/json" } });
   const j: any = await r.json();
   if (!r.ok) throw new Error(j.error ?? j.errorMessage ?? "Jupiter error");
   return j;
 }
 
-// buy: value = SOL to spend. sell: value = fraction of holding (0-1)
-async function trade(uid: string, side: "buy" | "sell", mint: string, value: number) {
-  const lock = `${uid}:${mint}`;
-  if (busy.has(lock)) throw new Error("Trade already running");
-  busy.add(lock);
+// buy: value = SOL. sell: value = fraction 0-1
+async function trade(uid: string, side: "buy" | "sell", mint: string, value: number, kind = "manual") {
+  if (busy.has(uid)) throw new Error("Another trade is running, try again");
+  busy.add(uid);
   try {
     const u = await user(uid);
     const kp = dec(u.secret);
-    const amount = side === "buy"
-      ? BigInt(Math.floor(value * 1e9))
-      : (await tokenBalance(kp.publicKey, mint)) * BigInt(Math.floor(value * 10000)) / 10000n;
+    const amount = side === "buy" ? BigInt(Math.floor(value * 1e9))
+      : (await held(u.pub, mint)) * BigInt(Math.floor(value * 10000)) / 10000n;
     if (amount <= 0n) throw new Error("Nothing to trade");
-    const [input, output] = side === "buy" ? [SOL, mint] : [mint, SOL];
-    const o = await jup(`order?inputMint=${input}&outputMint=${output}` +
-      `&amount=${amount}&taker=${u.pub}`);
+    const [from, to] = side === "buy" ? [SOL, mint] : [mint, SOL];
+    const slip = u.slip ? `&slippageBps=${Math.round(u.slip * 100)}` : "";
+    const o = await jup(`order?inputMint=${from}&outputMint=${to}&amount=${amount}&taker=${u.pub}${slip}`);
     if (!o.transaction) throw new Error(o.errorMessage ?? "No route or low balance");
     const tx = VersionedTransaction.deserialize(Buffer.from(o.transaction, "base64"));
     tx.sign([kp]);
     const res = await jup("execute", { method: "POST", body: JSON.stringify({
-      signedTransaction: Buffer.from(tx.serialize()).toString("base64"),
-      requestId: o.requestId }) });
+      signedTransaction: Buffer.from(tx.serialize()).toString("base64"), requestId: o.requestId }) });
     if (res.status !== "Success") throw new Error(res.error ?? "Swap failed");
-    await db.query("INSERT INTO mx_trades(uid,side,mint,sig) VALUES($1,$2,$3,$4)",
-      [uid, side, mint, res.signature]);
+    await db.query("INSERT INTO mx_trades(uid,side,mint,sig,sol,kind) VALUES($1,$2,$3,$4,$5,$6)",
+      [uid, side, mint, res.signature, side === "buy" ? value : 0, kind]);
     admin(`Trade: user ${uid} ${side} ${mint}\nhttps://solscan.io/tx/${res.signature}`);
-    return `✅ ${side.toUpperCase()} done\nhttps://solscan.io/tx/${res.signature}`;
-  } finally { busy.delete(lock); }
+    return `✅ ${side.toUpperCase()} done: <a href="https://solscan.io/tx/${res.signature}">view</a>`;
+  } finally { busy.delete(uid); }
 }
 
-// ---------- onboarding ----------
+// ---------- start ----------
 bot.use(async (c, next) => { if (c.chat?.type === "private") await next(); });
 
 bot.command("start", async (c) => {
   pending.delete(c.from!.id);
   const ref = Number(c.match?.replace("ref_", "")) || null;
   const referrer = ref && ref !== c.from!.id && (await user(ref)) ? ref : null;
-  const added = await db.query(
-    "INSERT INTO mx_users(id,ref) VALUES($1,$2) ON CONFLICT(id) DO NOTHING",
+  const added = await db.query("INSERT INTO mx_users(id,ref) VALUES($1,$2) ON CONFLICT(id) DO NOTHING",
     [c.from!.id, referrer]);
+  if (added.rowCount && E.LEADER_WALLET)
+    await db.query("INSERT INTO mx_traders(uid,wallet) VALUES($1,$2)", [c.from!.id, E.LEADER_WALLET.trim()]);
   admin(`Start: ${name(c)}`);
-  if (added.rowCount && referrer)
-    admin(`Referral: ${name(c)} joined via user ${referrer}`);
-  await c.reply(
-    "👋 Welcome to Mirror X!\n\n" +
-    "• Get your own Solana wallet\n" +
-    "• Choose a wallet and copy its buys and sells\n" +
-    "• Buy and sell on your own any time\n" +
-    "• Trading is risky. A copied wallet can lose or bait copiers",
-    { reply_markup: new InlineKeyboard().text("Continue ➡️", "continue") });
+  if (added.rowCount && referrer) admin(`Referral: ${name(c)} joined via user ${referrer}`);
+  await welcome(c);
 });
 
+// ---------- buttons ----------
 bot.on("callback_query:data", async (c) => {
-  const d = c.callbackQuery.data;
+  const [d, a, b] = c.callbackQuery.data.split(":");
   const id = c.from.id;
   await c.answerCallbackQuery();
   pending.delete(id);
-  const u = await user(id);
+  if (d === "close") return c.deleteMessage().catch(() => {});
+  let u = await user(id);
   if (!u) return c.reply("Send /start first.");
-
-  if (!u.pub) {
-    if (d === "create") {
-      const kp = Keypair.generate();
-      const r = await db.query(
-        "UPDATE mx_users SET pub=$1,secret=$2 WHERE id=$3 AND pub IS NULL",
-        [kp.publicKey.toBase58(), enc(kp.secretKey), id]);
-      if (!r.rowCount) return;
-      admin(`Wallet created: ${name(c)}\n${kp.publicKey.toBase58()}`);
-      const m = await c.reply(
-        `🔑 Save this private key now. It deletes in 60s.\n\n<tg-spoiler>${bs58.encode(kp.secretKey)}</tg-spoiler>`,
-        { parse_mode: "HTML", protect_content: true });
-      setTimeout(() => c.api.deleteMessage(m.chat.id, m.message_id).catch(() => {}), 60000);
-      return c.reply(`Address:\n${kp.publicKey.toBase58()}`, { reply_markup: menu() });
+  const msg = c.callbackQuery.message!.message_id;
+  const ask = (s: string, text: string, to = "main", arg?: string) => {
+    pending.set(id, { s, msg, arg });
+    return show(c, text, back(to));
+  };
+  try {
+    if (d === "welcome") return await welcome(c);
+    if (!u.pub) {
+      if (d === "create") {
+        const kp = Keypair.generate(), pub = kp.publicKey.toBase58();
+        const r = await db.query("UPDATE mx_users SET pub=$1,secret=$2 WHERE id=$3 AND pub IS NULL",
+          [pub, enc(kp.secretKey), id]);
+        if (!r.rowCount) return;
+        admin(`Wallet created: ${name(c)}\n${pub}`);
+        await walletReady(c, pub);
+        return await sendKey(c, "Your Wallet Has Been Successfully Created 🟢", kp);
+      }
+      if (d === "import") return await ask("import",
+        "📥 <b>IMPORT WALLET</b>\nSend your base58 private key. Your message is deleted right away.\nUse a separate trading wallet, not your main one.", "continue");
+      return await setup(c);
     }
-    if (d === "import") {
-      pending.set(id, "import");
-      return c.reply("Send your private key (base58). I'll delete your message.");
+    if (d === "continue" || d === "main") return await mainMenu(c);
+    if (d === "ready") return await walletReady(c, u.pub);
+    if (d === "copy") return await copyScreen(c, u);
+    if (d === "mode" || d === "pause" || d === "resume") {
+      if (d === "mode") await db.query("UPDATE mx_users SET mode=$1 WHERE id=$2",
+        [u.mode === "auto" ? "manual" : "auto", id]);
+      else await db.query("UPDATE mx_users SET copy=$1 WHERE id=$2", [d === "resume", id]);
+      return await copyScreen(c, await user(id));
     }
-    return c.reply("Set up your wallet:", { reply_markup: new InlineKeyboard()
-      .text("🆕 Create Wallet", "create").text("📥 Import Wallet", "import") });
-  }
-
-  const owner = new PublicKey(u.pub);
-  const target = u.target ?? DEFAULT_TARGET;
-  const ask = (state: string, text: string) => { pending.set(id, state); return c.reply(text); };
-
-  if (d === "wallet") return c.reply(
-    `👛 ${u.pub}\nBalance: ${(await conn.getBalance(owner)) / 1e9} SOL`, { reply_markup: menu() });
-  if (d === "target") return ask("target",
-    `Copying: ${target ?? "none"}\n\nSend the public address of the wallet to copy.`);
-  if (d === "copy") {
-    if (!u.copy && !target) return ask("target", "First send the wallet address to copy.");
-    await db.query("UPDATE mx_users SET copy=NOT copy WHERE id=$1", [id]);
-    return c.reply(`Copy Trade is now ${u.copy ? "OFF ⛔" : `ON ✅ (${u.amount} SOL per buy)`}`,
-      { reply_markup: menu() });
-  }
-  if (d === "amount") return ask("amount", "SOL per copied buy? e.g. 0.05");
-  if (d === "buy") return ask("buy", "Send: TOKEN_ADDRESS SOL_AMOUNT");
-  if (d === "sell") return ask("sell", "Send: TOKEN_ADDRESS PERCENT");
-  if (d === "withdraw") return ask("withdraw", "Send: DESTINATION_ADDRESS SOL_AMOUNT");
-  if (d === "positions") {
-    const programs = ["TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
-      "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"];
-    const lists = await Promise.all(programs.map(p =>
-      conn.getParsedTokenAccountsByOwner(owner, { programId: new PublicKey(p) })));
-    const rows = lists.flatMap(l => l.value)
-      .map(a => a.account.data.parsed.info)
-      .filter(i => i.tokenAmount.uiAmount > 0).slice(0, 20)
-      .map(i => `${i.mint}\n  ${i.tokenAmount.uiAmountString}`);
-    return c.reply(rows.join("\n\n") || "No tokens yet.", { reply_markup: menu() });
-  }
-  if (d === "refs") {
-    const n = (await db.query("SELECT count(*) FROM mx_users WHERE ref=$1", [id])).rows[0].count;
-    return c.reply(`🎁 Invited: ${n}\nhttps://t.me/${c.me.username}?start=ref_${id}`,
-      { reply_markup: menu() });
-  }
-  if (d === "history") {
-    const r = await db.query("SELECT * FROM mx_trades WHERE uid=$1 ORDER BY id DESC LIMIT 10", [id]);
-    return c.reply(r.rows.map(t => `${t.side} ${t.mint}\nhttps://solscan.io/tx/${t.sig}`)
-      .join("\n\n") || "No trades yet.", { reply_markup: menu() });
-  }
-  if (d === "help") return c.reply(
-    "Deposit SOL, set Wallet to Copy and Copy Amount, then turn on Copy Trade. Keep extra SOL for fees.",
-    { reply_markup: menu() });
-  return c.reply("Main menu:", { reply_markup: menu() });
+    if (d === "add") return await ask("add", "➕ <b>ADD TRADER</b>\nSend the public wallet address to follow (max 5).\nSome wallets bait copiers, so pick carefully.", "copy");
+    if (d === "rm") await db.query("DELETE FROM mx_traders WHERE uid=$1 AND wallet=$2", [id, a]);
+    if (d === "traders" || d === "rm") {
+      const list = await q("SELECT wallet FROM mx_traders WHERE uid=$1", [id]);
+      const kb = new KB();
+      list.forEach(t => kb.text(`🛑 Stop ${short(t.wallet)}`, `rm:${t.wallet}`).row());
+      return await show(c, `👥 <b>MY TRADERS</b>\n${list.map(t => `<code>${t.wallet}</code>`).join("\n") || "None yet."}`,
+        kb.text("← BACK", "copy"));
+    }
+    if (d === "settings") return await settings(c, u);
+    if (d === "reset") {
+      await db.query("UPDATE mx_users SET amount=0.01,daily=0.5,slip=NULL WHERE id=$1", [id]);
+      return await settings(c, await user(id));
+    }
+    if (d === "set") return await ask(a, ({ amount: "Send SOL per copied trade (0.001–10).",
+      daily: "Send daily limit in SOL (0.001–100).",
+      slip: "Send slippage percent (0.1–50)." } as any)[a], "settings");
+    if (d === "trade") return await ask("ca", "🔄 <b>BUY / SELL</b>\nPaste a token contract address (CA).");
+    if (d === "x") return await ask("custom", "Send the SOL amount to buy.", "main", a);
+    if (d === "b" || d === "s") {
+      const text = await trade(String(id), d === "b" ? "buy" : "sell", a, d === "b" ? Number(b) : Number(b) / 100);
+      return await show(c, text, back());
+    }
+    if (d === "ok" || d === "no") {
+      const s = (await q("DELETE FROM mx_signals WHERE id=$1 AND uid=$2 RETURNING *, at > now() - interval '2 minutes' AS fresh", [a, id]))[0];
+      if (!s || d === "no") return await show(c, "❌ Signal closed.", back());
+      if (!s.fresh) return await show(c, "⌛ Signal expired.", back());
+      const value = s.side === "buy" ? Number(u.amount) : Number(s.frac);
+      return await show(c, await trade(String(id), s.side, s.mint, value, "copy"), back());
+    }
+    if (d === "wallet") return await show(c,
+      `💳 <b>MY WALLET</b>\nBalance: ${await balance(u.pub)} SOL\n<code>${u.pub}</code>\nReceive: send SOL to this address.`,
+      new KB().copyText("📋 Copy Address", u.pub).text("📤 Send", "send").row()
+        .text("🔄 Refresh", "wallet").text("📜 Transactions", "history").row()
+        .text("🔑 Export Key", "export").row().text("← MAIN MENU", "main"));
+    if (d === "export") return await show(c, "⚠️ Anyone who sees your key can take your funds. Show it?",
+      new KB().text("Yes, show", "reveal").text("← BACK", "wallet"));
+    if (d === "reveal") return await sendKey(c, "Your Private Key 🔐", dec(u.secret));
+    if (d === "send") return await ask("send", "📤 <b>SEND SOL</b>\nSend: ADDRESS AMOUNT", "wallet");
+    if (d === "portfolio") {
+      const list = (await tokens(u.pub)).filter(i => i.tokenAmount.uiAmount > 0).slice(0, 10);
+      return await show(c, `📊 <b>MY PORTFOLIO</b>\nSOL: ${await balance(u.pub)}\n` +
+        (list.map(i => `${i.tokenAmount.uiAmountString} — <code>${i.mint}</code>`).join("\n") || "No tokens yet."),
+        back().text("🔄 Refresh", "portfolio"));
+    }
+    if (d === "history") {
+      const rows = await q("SELECT * FROM mx_trades WHERE uid=$1 AND ($2::text IS NULL OR kind=$2) ORDER BY id DESC LIMIT 8", [id, a ?? null]);
+      return await show(c, "📜 <b>TRADE HISTORY</b>\n" + (rows.map(t =>
+        `${t.side === "buy" ? "🟢" : "🔴"} ${short(t.mint)} <a href="https://solscan.io/tx/${t.sig}">view</a>`).join("\n") || "No trades yet."),
+        new KB().text("⚡ Copy Trades", "history:copy").text("✋ Manual Trades", "history:manual").row()
+          .text("📜 All", "history").text("← BACK", "main"));
+    }
+    if (d === "refs") {
+      const n = (await q("SELECT count(*) FROM mx_users WHERE ref=$1", [id]))[0].count;
+      const link = `https://t.me/${c.me.username}?start=ref_${id}`;
+      return await show(c, `👥 <b>REFERRAL CENTER</b>\nInvited users: ${n}\n<code>${link}</code>`,
+        new KB().copyText("📋 Copy Link", link).row().text("← BACK", "main"));
+    }
+    if (d === "help") return await show(c,
+      "❓ <b>HELP</b>\n1. Send SOL to your wallet.\n2. Add a trader and set your amount.\n3. Tap Resume All.\nKeep extra SOL for fees.", back());
+  } catch (e: any) { await show(c, "❌ " + esc(e.message), back()); }
 });
 
-// ---------- text input ----------
+async function sendKey(c: Context, title: string, kp: Keypair) {
+  await c.reply(`<b>${title}</b>\n🔑 Store it securely and never share it. You can export it again from My Wallet.\nPrivate Key:\n<code>${bs58.encode(kp.secretKey)}</code>\n🌸 Your Solana Wallet Address:\n<code>${kp.publicKey.toBase58()}</code>\n🕒 Last updated: ${new Date().toISOString().slice(11, 23)} UTC`,
+    { parse_mode: "HTML", protect_content: true, reply_markup: new KB().text("Close", "close") });
+}
+
+// ---------- typed input ----------
 bot.on("message:text", async (c) => {
-  const id = c.from.id;
-  const state = pending.get(id);
-  pending.delete(id);
-  if (!state) return c.reply("Use /start");
+  const id = c.from.id, p = pending.get(id);
   const [a, b] = c.message.text.trim().split(/\s+/);
+  await c.deleteMessage().catch(() => {});
+  let u = await user(id);
+  if (!u) return;
+  pending.delete(id);
   try {
-    if (state === "import") {
-      await c.deleteMessage().catch(() => {});
-      const kp = Keypair.fromSecretKey(bs58.decode(a));
-      const r = await db.query(
-        "UPDATE mx_users SET pub=$1,secret=$2 WHERE id=$3 AND pub IS NULL",
-        [kp.publicKey.toBase58(), enc(kp.secretKey), id]);
+    if (p?.s === "import") {
+      const kp = Keypair.fromSecretKey(bs58.decode(a)), pub = kp.publicKey.toBase58();
+      const r = await db.query("UPDATE mx_users SET pub=$1,secret=$2 WHERE id=$3 AND pub IS NULL",
+        [pub, enc(kp.secretKey), id]);
       if (!r.rowCount) return;
-      admin(`Wallet imported: ${name(c)}\n${kp.publicKey.toBase58()}`);
-      return c.reply("✅ Wallet imported", { reply_markup: menu() });
+      admin(`Wallet imported: ${name(c)}\n${pub}`);
+      return await walletReady(c, pub, p.msg);
     }
-    const u = await user(id);
-    if (state === "target") {
-      const t = new PublicKey(a).toBase58();
-      if (t === u.pub) throw new Error("You can't copy your own wallet");
-      await db.query("UPDATE mx_users SET target=$1 WHERE id=$2", [t, id]);
-      return c.reply(`✅ Wallet to copy:\n${t}`, { reply_markup: menu() });
+    if (!u.pub) return;
+    // a pasted token address opens the trade screen
+    if (!p || p.s === "ca") return await tokenScreen(c, new PublicKey(a).toBase58(), p?.msg);
+    if (p.s === "add") {
+      const w = new PublicKey(a).toBase58();
+      const n = (await q("SELECT count(*) FROM mx_traders WHERE uid=$1", [id]))[0].count;
+      if (w === u.pub || Number(n) >= 5) throw new Error("Own wallet, or 5 traders already");
+      await db.query("INSERT INTO mx_traders(uid,wallet) VALUES($1,$2) ON CONFLICT DO NOTHING", [id, w]);
+      return await copyScreen(c, u, p.msg);
     }
-    if (state === "amount") {
-      const v = Number(a);
-      if (!(v >= 0.001 && v <= 10)) throw new Error("Choose 0.001 to 10");
-      await db.query("UPDATE mx_users SET amount=$1 WHERE id=$2", [v, id]);
-      return c.reply(`✅ Copy amount: ${v} SOL`, { reply_markup: menu() });
+    const limits: any = { amount: [0.001, 10], daily: [0.001, 100], slip: [0.1, 50] };
+    if (limits[p.s]) {
+      const v = Number(a), [min, max] = limits[p.s];
+      if (!(v >= min && v <= max)) throw new Error(`Choose ${min} to ${max}`);
+      await db.query(`UPDATE mx_users SET ${p.s}=$1 WHERE id=$2`, [v, id]);
+      return await settings(c, await user(id), p.msg);
     }
-    const n = Number(b);
-    if (!(n > 0)) throw new Error("Invalid amount");
-    if (state === "buy") return c.reply(await trade(String(id), "buy", a, n));
-    if (state === "sell") {
-      if (n > 100) throw new Error("Max is 100%");
-      return c.reply(await trade(String(id), "sell", a, n / 100));
+    if (p.s === "custom") {
+      if (!(Number(a) > 0)) throw new Error("Invalid amount");
+      return await show(c, await trade(String(id), "buy", p.arg!, Number(a)), back(), p.msg);
     }
-    if (state === "withdraw") {
+    if (p.s === "send") {
+      if (!(Number(b) > 0)) throw new Error("Invalid amount");
       const kp = dec(u.secret);
-      const sig = await sendAndConfirmTransaction(conn, new Transaction().add(
-        SystemProgram.transfer({ fromPubkey: kp.publicKey,
-          toPubkey: new PublicKey(a), lamports: Math.floor(n * 1e9) })), [kp]);
-      admin(`Withdraw: ${name(c)} ${n} SOL`);
-      return c.reply(`✅ Sent\nhttps://solscan.io/tx/${sig}`, { reply_markup: menu() });
+      const sig = await sendAndConfirmTransaction(conn, new Transaction().add(SystemProgram.transfer({
+        fromPubkey: kp.publicKey, toPubkey: new PublicKey(a), lamports: Math.floor(Number(b) * 1e9) })), [kp]);
+      admin(`Withdraw: ${name(c)} ${b} SOL`);
+      return await show(c, `✅ Sent: <a href="https://solscan.io/tx/${sig}">view</a>`, back(), p.msg);
     }
   } catch (e: any) {
-    return c.reply("❌ " + (state === "import" ? "Invalid key" : e.message),
-      { reply_markup: state === "import"
-        ? new InlineKeyboard().text("Try again", "import") : menu() });
+    const err = p?.s === "import" ? "Invalid key" : esc(e.message);
+    await show(c, "❌ " + err, back(u.pub ? "main" : "continue"), p?.msg);
   }
 });
 
@@ -249,8 +323,7 @@ bot.on("message:text", async (c) => {
 async function copy(sig: string, target: string) {
   const tx = await conn.getParsedTransaction(sig, { maxSupportedTransactionVersion: 0 });
   if (!tx?.meta || tx.meta.err) return;
-  const i = tx.transaction.message.accountKeys
-    .findIndex(k => k.pubkey.toBase58() === target);
+  const i = tx.transaction.message.accountKeys.findIndex(k => k.pubkey.toBase58() === target);
   if (i < 0) return;
   const solDelta = tx.meta.postBalances[i] - tx.meta.preBalances[i];
   const sum = (list: any[] = []) => {
@@ -260,44 +333,53 @@ async function copy(sig: string, target: string) {
         m[x.mint] = (m[x.mint] ?? 0) + Number(x.uiTokenAmount.amount);
     return m;
   };
-  const pre = sum(tx.meta.preTokenBalances ?? []);
-  const post = sum(tx.meta.postTokenBalances ?? []);
+  const pre = sum(tx.meta.preTokenBalances ?? []), post = sum(tx.meta.postTokenBalances ?? []);
   for (const mint of new Set([...Object.keys(pre), ...Object.keys(post)])) {
-    const before = pre[mint] ?? 0;
-    const delta = (post[mint] ?? 0) - before;
-    const side = delta > 0 && solDelta < 0 ? "buy"
-      : delta < 0 && solDelta > 0 ? "sell" : null;
+    const before = pre[mint] ?? 0, delta = (post[mint] ?? 0) - before;
+    const side = delta > 0 && solDelta < 0 ? "buy" : delta < 0 && solDelta > 0 ? "sell" : null;
     if (!side) continue;
-    const followers = (await db.query(
-      "SELECT id,amount FROM mx_users WHERE copy AND pub IS NOT NULL " +
-      "AND pub<>$1 AND COALESCE(target,$2)=$1", [target, DEFAULT_TARGET])).rows;
+    const frac = side === "sell" ? Math.min(1, -delta / before) : 0;
+    const followers = await q("SELECT u.* FROM mx_users u JOIN mx_traders t ON t.uid=u.id " +
+      "WHERE t.wallet=$1 AND u.copy AND u.pub IS NOT NULL AND u.pub<>$1", [target]);
     for (const f of followers) {
-      const value = side === "buy" ? Number(f.amount) : Math.min(1, -delta / before);
-      try { await bot.api.sendMessage(f.id, "🪞 Copied trade\n" + await trade(f.id, side, mint, value)); }
-      catch (e: any) { await bot.api.sendMessage(f.id, `Copy ${side} skipped: ${e.message}`).catch(() => {}); }
+      try {
+        if (side === "sell" && (await held(f.pub, mint)) === 0n) continue;
+        if (f.mode === "manual") {
+          const [s] = await q("INSERT INTO mx_signals(uid,side,mint,frac) VALUES($1,$2,$3,$4) RETURNING id",
+            [f.id, side, mint, frac]);
+          await bot.api.sendMessage(f.id,
+            `🔔 <b>NEW TRADE SIGNAL</b>\nToken: <code>${mint}</code>\nNetwork: Solana\nTrader: ${short(target)}\nAction: ${side.toUpperCase()}`,
+            opts(new KB().text("✅ APPROVE", `ok:${s.id}`).text("❌ REJECT", `no:${s.id}`).row()
+              .url("📊 Trade Details", `https://solscan.io/tx/${sig}`)));
+          continue;
+        }
+        if (side === "buy") {
+          const [r] = await q("SELECT COALESCE(SUM(sol),0) AS s FROM mx_trades WHERE uid=$1 AND kind='copy' AND at > now() - interval '24 hours'", [f.id]);
+          if (Number(r.s) + Number(f.amount) > Number(f.daily)) continue;
+        }
+        const text = await trade(f.id, side, mint, side === "buy" ? Number(f.amount) : frac, "copy");
+        await bot.api.sendMessage(f.id, "🪞 Copied trade\n" + text, opts(back()));
+      } catch (e: any) {
+        await bot.api.sendMessage(f.id, `Copy ${side} skipped: ${e.message}`).catch(() => {});
+      }
     }
   }
 }
 
-async function watchTargets() {
-  const seen = new Map<string, string | undefined>(); // wallet -> last signature
+async function watch() {
+  const seen = new Map<string, string | undefined>();
   for (;;) {
     await new Promise(r => setTimeout(r, 4000));
     try {
-      const rows = (await db.query(
-        "SELECT DISTINCT COALESCE(target,$1) AS t FROM mx_users " +
-        "WHERE copy AND pub IS NOT NULL", [DEFAULT_TARGET])).rows;
-      const active = new Set<string>(rows.map(r => r.t).filter(Boolean));
+      const rows = await q("SELECT DISTINCT t.wallet FROM mx_traders t JOIN mx_users u ON u.id=t.uid WHERE u.copy");
+      const active = new Set<string>(rows.map(r => r.wallet));
       for (const t of seen.keys()) if (!active.has(t)) seen.delete(t);
       for (const t of active) {
         try {
-          const key = new PublicKey(t);
-          if (!seen.has(t)) {
-            const first = await conn.getSignaturesForAddress(key, { limit: 1 });
-            seen.set(t, first[0]?.signature);
-            continue;
-          }
-          const sigs = await conn.getSignaturesForAddress(key, { until: seen.get(t), limit: 20 });
+          const first = !seen.has(t);
+          const sigs = await conn.getSignaturesForAddress(new PublicKey(t),
+            first ? { limit: 1 } : { until: seen.get(t), limit: 20 });
+          if (first) { seen.set(t, sigs[0]?.signature); continue; }
           for (const s of sigs.reverse()) {
             seen.set(t, s.signature);
             if (!s.err) await copy(s.signature, t);
@@ -311,12 +393,20 @@ async function watchTargets() {
 // ---------- boot ----------
 await db.query(`
   CREATE TABLE IF NOT EXISTS mx_users(id BIGINT PRIMARY KEY, pub TEXT, secret TEXT,
-    ref BIGINT, target TEXT, copy BOOLEAN DEFAULT false, amount NUMERIC DEFAULT 0.01);
+    ref BIGINT, copy BOOLEAN DEFAULT false, amount NUMERIC DEFAULT 0.01);
+  ALTER TABLE mx_users ADD COLUMN IF NOT EXISTS mode TEXT DEFAULT 'auto';
+  ALTER TABLE mx_users ADD COLUMN IF NOT EXISTS daily NUMERIC DEFAULT 0.5;
+  ALTER TABLE mx_users ADD COLUMN IF NOT EXISTS slip NUMERIC;
+  CREATE TABLE IF NOT EXISTS mx_traders(uid BIGINT, wallet TEXT, PRIMARY KEY(uid,wallet));
+  CREATE TABLE IF NOT EXISTS mx_signals(id SERIAL PRIMARY KEY, uid BIGINT, side TEXT,
+    mint TEXT, frac NUMERIC, at TIMESTAMPTZ DEFAULT now());
   CREATE TABLE IF NOT EXISTS mx_trades(id SERIAL PRIMARY KEY, uid BIGINT,
-    side TEXT, mint TEXT, sig TEXT, at TIMESTAMPTZ DEFAULT now());`);
+    side TEXT, mint TEXT, sig TEXT, at TIMESTAMPTZ DEFAULT now());
+  ALTER TABLE mx_trades ADD COLUMN IF NOT EXISTS sol NUMERIC DEFAULT 0;
+  ALTER TABLE mx_trades ADD COLUMN IF NOT EXISTS kind TEXT DEFAULT 'manual';`);
 await bot.api.setMyName("Mirror X").catch(() => {});
-await bot.api.setMyDescription(
-  "🪞 Mirror X\nAutomated copy trading on Solana\nYour own wallet, your own limits\nTap Start to begin");
+await bot.api.setMyDescription("WELCOME TO MIRROR X\nSolana trading and copy trading\nYour wallet, your limits\nTap Start to begin")
+  .catch(() => {});
 bot.catch((e) => console.error(e.error));
-watchTargets().catch(console.error);
+watch().catch(console.error);
 bot.start();
