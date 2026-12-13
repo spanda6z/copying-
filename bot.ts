@@ -63,6 +63,31 @@ async function show(c: Context, text: string, kb: KB, msg?: number) {
   });
 }
 
+// ---------- prices ----------
+let solPrice = 0;
+async function refreshPrice() {
+  try {
+    const r: any = await (await fetch(`https://api.jup.ag/price/v2?ids=${SOL}`)).json();
+    solPrice = Number(r.data?.[SOL]?.price ?? solPrice);
+  } catch (e) { console.error("Price fetch failed:", e); }
+}
+async function portfolioValue(pub: string) {
+  const sol = await balance(pub);
+  return { sol, usd: sol * solPrice };
+}
+// Keeps one snapshot per user per UTC day, and returns the value from before today
+async function dailyPnl(uid: string, usd: number) {
+  const today = new Date().toISOString().slice(0, 10);
+  await db.query(
+    `INSERT INTO mx_snapshots(uid, day, usd) VALUES($1,$2,$3) ON CONFLICT(uid, day) DO NOTHING`,
+    [uid, today, usd]);
+  const prev = (await q(
+    `SELECT usd FROM mx_snapshots WHERE uid=$1 AND day < $2 ORDER BY day DESC LIMIT 1`, [uid, today]))[0];
+  if (!prev || Number(prev.usd) === 0) return { delta: 0, pct: 0 };
+  const delta = usd - Number(prev.usd);
+  return { delta, pct: (delta / Number(prev.usd)) * 100 };
+}
+
 // ---------- screens ----------
 const mainKb = () => new KB()
   .text("⚡ Copy Trade", "copy").text("🔄 Buy / Sell", "trade").row()
@@ -70,9 +95,19 @@ const mainKb = () => new KB()
   .text("📜 History", "history").text("👥 Referrals", "refs").row()
   .text("⚙️ Settings", "settings").text("❓ Help", "help");
 
-const mainMenu = (c: Context, msg?: number) => show(c,
-  "🏠 <b>MIRROR X MAIN MENU</b>\nCopy traders, trade tokens and manage your wallet.\nTip: paste a token address any time to buy or sell.",
-  mainKb(), msg);
+const mainMenu = async (c: Context, msg?: number) => {
+  const u = await user(c.from!.id);
+  const { sol, usd } = await portfolioValue(u.pub);
+  const { delta, pct } = await dailyPnl(String(u.id), usd);
+  const sign = delta >= 0 ? "+" : "";
+  await show(c,
+    `Welcome back, @${c.from!.username ?? c.from!.first_name}.\nYour next move starts here.\n\n` +
+    `💼 <b>PORTFOLIO</b>\n<code>${u.pub}</code>\n` +
+    `Total Value: $${usd.toFixed(2)}\nSOL Balance: ${sol.toFixed(4)} SOL\n` +
+    `Daily PnL: ${sign}$${delta.toFixed(2)} (${sign}${pct.toFixed(2)}%)\n` +
+    (sol === 0 ? "\n⚠️ Fund your wallet to start trading." : ""),
+    mainKb(), msg);
+};
 
 const setup = (c: Context) => show(c,
   "💳 <b>WALLET SETUP</b>\nCreate a new Solana wallet or import your own.",
@@ -201,7 +236,7 @@ bot.on("callback_query:data", async (c) => {
         "📥 <b>IMPORT WALLET</b>\nSend your base58 private key. Your message is deleted right away.\nUse a separate trading wallet, not your main one.", "continue");
       return await setup(c);
     }
-    if (d === "continue" || d === "main") return await mainMenu(c);
+    if (d === "continue" || d === "main") return await mainMenu(c, msg);
     if (d === "ready") return await walletReady(c, u.pub);
     if (d === "copy") return await copyScreen(c, u);
     if (d === "mode" || d === "pause" || d === "resume") {
@@ -414,10 +449,13 @@ await db.query(`
   CREATE TABLE IF NOT EXISTS mx_trades(id SERIAL PRIMARY KEY, uid BIGINT,
     side TEXT, mint TEXT, sig TEXT, at TIMESTAMPTZ DEFAULT now());
   ALTER TABLE mx_trades ADD COLUMN IF NOT EXISTS sol NUMERIC DEFAULT 0;
-  ALTER TABLE mx_trades ADD COLUMN IF NOT EXISTS kind TEXT DEFAULT 'manual';`);
+  ALTER TABLE mx_trades ADD COLUMN IF NOT EXISTS kind TEXT DEFAULT 'manual';
+  CREATE TABLE IF NOT EXISTS mx_snapshots(uid BIGINT, day DATE, usd NUMERIC, PRIMARY KEY(uid, day));`);
 await bot.api.setMyName("Mirror X").catch(() => {});
 await bot.api.setMyDescription("WELCOME TO MIRROR X\nSolana trading and copy trading\nYour wallet, your limits\nTap Start to begin")
   .catch(() => {});
 bot.catch((e) => console.error(e.error));
 watch().catch(console.error);
+refreshPrice();
+setInterval(refreshPrice, 60_000);
 bot.start();
