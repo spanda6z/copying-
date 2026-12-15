@@ -141,7 +141,7 @@ const settings = (c: Context, u: any, msg?: number) => show(c,
 
 async function tokenScreen(c: Context, mint: string, u: any, msg?: number) {
   const [pairs, holdings] = await Promise.all([
-    fetch(\`https://api.dexscreener.com/token-pairs/v1/solana/\${mint}\`).then(async r => {
+    fetch(`https://api.dexscreener.com/token-pairs/v1/solana/${mint}`).then(async r => {
       if (!r.ok) throw new Error("Market data unavailable");
       return r.json() as Promise<any[]>;
     }),
@@ -170,34 +170,34 @@ async function tokenScreen(c: Context, mint: string, u: any, msg?: number) {
   const mode = u.trade_mode === "sell" ? "sell" : "buy";
   const tracked = (await q("SELECT 1 FROM mx_watchlist WHERE uid=$1 AND mint=$2", [c.from!.id, mint])).length > 0;
   const text =
-    \`🌞 <b>\${name} ($\${symbol})</b>\n\` +
-    \`<code>\${mint}</code>\n\` +
-    \`<a href="https://dexscreener.com/solana/\${pair.pairAddress}">\${esc(String(pair.dexId ?? "Solana"))} · \${esc(String(quote?.symbol ?? "—"))} Pool</a>\n\n\` +
-    \`📊 MC $ \${fmt(cap)} | 💵 Price $\${price ? price.toPrecision(6) : "—"}\n\` +
-    \`💧 Liquidity | $\${fmt(liquidity)}\n\` +
-    \`📈 24h Volume | $\${fmt(pair.volume?.h24)}\n\` +
-    \`🧾 24h Buys / Sells | \${fmt(pair.txns?.h24?.buys)} / \${fmt(pair.txns?.h24?.sells)}\n\n\` +
-    \`🤝 <b>Balance</b>\n<code>Wallet | \${symbol} | USDC\nMain   | \${fmt(own)} | $\${fmt(usdc)}</code>\n\n\` +
-    \`🔗 <a href="https://dexscreener.com/solana/\${mint}">Chart</a> · <a href="https://solscan.io/token/\${mint}">Solscan</a> · <a href="https://rugcheck.xyz/tokens/\${mint}">Rugcheck</a>\n\` +
-    \`🕐 Updated | \${updated}\`;
+    `🌞 <b>${name} ($${symbol})</b>\n` +
+    `<code>${mint}</code>\n` +
+    `<a href="https://dexscreener.com/solana/${pair.pairAddress}">${esc(String(pair.dexId ?? "Solana"))} · ${esc(String(quote?.symbol ?? "—"))} Pool</a>\n\n` +
+    `📊 MC $ ${fmt(cap)} | 💵 Price $${price ? price.toPrecision(6) : "—"}\n` +
+    `💧 Liquidity | $${fmt(liquidity)}\n` +
+    `📈 24h Volume | $${fmt(pair.volume?.h24)}\n` +
+    `🧾 24h Buys / Sells | ${fmt(pair.txns?.h24?.buys)} / ${fmt(pair.txns?.h24?.sells)}\n\n` +
+    `🤝 <b>Balance</b>\n<code>Wallet | ${symbol} | USDC\nMain   | ${fmt(own)} | $${fmt(usdc)}</code>\n\n` +
+    `🔗 <a href="https://dexscreener.com/solana/${mint}">Chart</a> · <a href="https://solscan.io/token/${mint}">Solscan</a> · <a href="https://rugcheck.xyz/tokens/${mint}">Rugcheck</a>\n` +
+    `🕐 Updated | ${updated}`;
   const kb = new KB()
-    .text(tracked ? "📍 Tracked ✓" : "📍 Track", \`track:\${mint}\`)
-    .text("🔄 SOL", \`quote:\${mint}\`).row()
-    .text(mode === "buy" ? "🟢 Buy Mode" : "🔴 Sell Mode", \`tm:\${mint}\`).row()
-    .text("💳 Main Wallet", \`activewallet:\${mint}\`)
-    .text("🔴 Multi", \`multi:\${mint}\`).row();
+    .text(tracked ? "📍 Tracked ✓" : "📍 Track", `track:${mint}`)
+    .text("🔄 SOL", `quote:${mint}`).row()
+    .text(mode === "buy" ? "🟢 Buy Mode" : "🔴 Sell Mode", `tm:${mint}`).row()
+    .text("💳 Main Wallet", `activewallet:${mint}`)
+    .text("🔴 Multi", `multi:${mint}`).row();
   if (mode === "buy") {
-    kb.text("🟢 0.01 SOL", \`b:\${mint}:0.01\`).text("🟢 0.05 SOL", \`b:\${mint}:0.05\`).text("🟢 0.1 SOL", \`b:\${mint}:0.1\`).row()
-      .text("🟢 0.2 SOL", \`b:\${mint}:0.2\`).text("🟢 0.5 SOL", \`b:\${mint}:0.5\`).text("🟢 1 SOL", \`b:\${mint}:1\`).row()
-      .text("✏️ Buy X SOL", \`x:\${mint}\`).text("🪙 Buy X Tokens", \`xt:\${mint}\`).row();
+    kb.text("🟢 0.01 SOL", `b:${mint}:0.01`).text("🟢 0.05 SOL", `b:${mint}:0.05`).text("🟢 0.1 SOL", `b:${mint}:0.1`).row()
+      .text("🟢 0.2 SOL", `b:${mint}:0.2`).text("🟢 0.5 SOL", `b:${mint}:0.5`).text("🟢 1 SOL", `b:${mint}:1`).row()
+      .text("✏️ Buy X SOL", `x:${mint}`).text("🪙 Buy X Tokens", `xt:${mint}`).row();
   } else {
-    kb.text("🔴 25%", \`s:\${mint}:25\`).text("🔴 50%", \`s:\${mint}:50\`).text("🔴 100%", \`s:\${mint}:100\`).row()
-      .text("✏️ Custom Sell", \`xs:\${mint}\`).row();
+    kb.text("🔴 25%", `s:${mint}:25`).text("🔴 50%", `s:${mint}:50`).text("🔴 100%", `s:${mint}:100`).row()
+      .text("✏️ Custom Sell", `xs:${mint}`).row();
   }
-  kb.text(\`Ⓑ Slippage | \${u.slip ? u.slip + "%" : "Auto"}\`, \`slip:\${mint}\`)
-    .text("Ⓑ Gas | Default", \`gas:\${mint}\`).row()
-    .text("⚙️ Snipe", \`snipe:\${mint}\`).text("⚙️ Buy Limit", \`limit:\${mint}\`).row()
-    .url("📈 Chart", \`https://dexscreener.com/solana/\${mint}\`).text("← BACK", "main");
+  kb.text(`Ⓑ Slippage | ${u.slip ? u.slip + "%" : "Auto"}`, `slip:${mint}`)
+    .text("Ⓑ Gas | Default", `gas:${mint}`).row()
+    .text("⚙️ Snipe", `snipe:${mint}`).text("⚙️ Buy Limit", `limit:${mint}`).row()
+    .url("📈 Chart", `https://dexscreener.com/solana/${mint}`).text("← BACK", "main");
   await show(c, text, kb, msg);
 }
 
@@ -330,22 +330,22 @@ bot.on("callback_query:data", async (c) => {
       return await tokenScreen(c, a, await user(id), msg);
     }
     if (d === "activewallet") return await show(c,
-      \`💳 <b>ACTIVE WALLET</b>\nMain wallet\n<code>\${u.pub}</code>\nThis account currently has one active wallet.\`,
-      new KB().text("← BACK TO TOKEN", \`reopen:\${a}\`), msg);
+      `💳 <b>ACTIVE WALLET</b>\nMain wallet\n<code>${u.pub}</code>\nThis account currently has one active wallet.`,
+      new KB().text("← BACK TO TOKEN", `reopen:${a}`), msg);
     if (d === "reopen") return await tokenScreen(c, a, u, msg);
     if (d === "quote") return await show(c,
       "🔄 SOL is the active buy currency for this wallet.",
-      new KB().text("← BACK TO TOKEN", \`reopen:\${a}\`), msg);
+      new KB().text("← BACK TO TOKEN", `reopen:${a}`), msg);
     if (d === "multi") return await show(c,
       "Multi-wallet execution is not enabled. The Main wallet remains selected; no additional wallet will be charged.",
-      new KB().text("← BACK TO TOKEN", \`reopen:\${a}\`), msg);
+      new KB().text("← BACK TO TOKEN", `reopen:${a}`), msg);
     if (d === "slip") return await ask("slip", "Send slippage percentage (0.1–50).", "main");
     if (d === "gas") return await show(c,
       "Gas is currently handled by the swap provider's default transaction settings.",
-      new KB().text("← BACK TO TOKEN", \`reopen:\${a}\`), msg);
+      new KB().text("← BACK TO TOKEN", `reopen:${a}`), msg);
     if (d === "snipe" || d === "limit") return await show(c,
       d === "snipe" ? "Snipe execution is not configured yet; no order has been placed." : "Limit-order execution is not configured yet; no order has been placed.",
-      new KB().text("← BACK TO TOKEN", \`reopen:\${a}\`), msg);
+      new KB().text("← BACK TO TOKEN", `reopen:${a}`), msg);
     if (d === "b" || d === "s") {
       const text = await trade(String(id), d === "b" ? "buy" : "sell", a, d === "b" ? Number(b) : Number(b) / 100);
       return await show(c, text, back());
