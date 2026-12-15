@@ -435,8 +435,19 @@ bot.on("message:text", async (c) => {
       return await show(c, await trade(String(id), "sell", p.arg!, pct / 100), back(), p.msg);
     }
     if (p.s === "customtokens") {
-      const solAmount = Number(a);
-      if (!(solAmount > 0 && solAmount <= 10)) throw new Error("Enter a SOL amount greater than 0 and no more than 10");
+      const tokenAmount = Number(a);
+      if (!(tokenAmount > 0)) throw new Error("Enter a valid token quantity");
+      const pairs: any[] = await fetch(`https://api.dexscreener.com/token-pairs/v1/solana/${p.arg}`).then(r => r.json());
+      const pair = (pairs ?? []).filter((x: any) =>
+        (x.baseToken?.address === p.arg || x.quoteToken?.address === p.arg) && Number(x.liquidity?.usd ?? 0) > 0
+      ).sort((x: any, y: any) => Number(y.liquidity?.usd ?? 0) - Number(x.liquidity?.usd ?? 0))[0];
+      const token = pair?.baseToken?.address === p.arg ? pair.baseToken : pair?.quoteToken;
+      const tokenPrice = Number(pair?.priceUsd ?? 0);
+      if (!tokenPrice) throw new Error("Token price unavailable; try again");
+      if (!solPrice) await refreshPrice();
+      if (!solPrice) throw new Error("SOL/USD price unavailable; try again");
+      const solAmount = tokenAmount * tokenPrice / solPrice;
+      if (!(solAmount > 0 && solAmount <= 10)) throw new Error("That token quantity requires an unsupported SOL amount");
       return await show(c, await trade(String(id), "buy", p.arg!, solAmount), back(), p.msg);
     }
     if (p.s === "custom") {
