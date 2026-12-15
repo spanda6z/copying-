@@ -195,7 +195,7 @@ async function tokenScreen(c: Context, mint: string, u: any, msg?: number) {
       .text("✏️ Custom Sell", `xs:${mint}`).row();
   }
   kb.text(`Ⓑ Slippage | ${u.slip ? u.slip + "%" : "Auto"}`, `slip:${mint}`)
-    .text("Ⓑ Gas | Default", `gas:${mint}`).row()
+    .text(`Ⓑ Gas | ${u.gas_level === "veryHigh" ? "Very High" : u.gas_level === "custom" ? "Custom" : u.gas_level ? u.gas_level[0].toUpperCase()+u.gas_level.slice(1) : "Auto"}`, `gas:${mint}`).row()
     .text("⚙️ Snipe", `snipe:${mint}`).text("⚙️ Buy Limit", `limit:${mint}`).row()
     .text("📋 Open Orders", `orders:${mint}`).row()
     .url("📈 Chart", `https://dexscreener.com/solana/${mint}`).text("← BACK", "main");
