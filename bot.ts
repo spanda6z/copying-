@@ -439,7 +439,7 @@ bot.on("callback_query:data", async (c) => {
     if (d === "gas") {
       const current = String(u.gas_level ?? "auto");
       const label = current === "veryHigh" ? "Very High" : current === "custom" ? "Custom" : current[0].toUpperCase() + current.slice(1);
-      return await show(c, `⛽ <b>PRIORITY FEE</b>\\nCurrent: <b>${label}</b>\\nFee cap: ${Number(u.gas_max_lamports ?? 100000).toLocaleString("en-US")} lamports\\n\\nAuto uses Jupiter managed landing. Other levels use Jupiter's priority-fee transaction builder; the cap limits the priority fee, not the base network fee.`,
+      return await show(c, `⛽ <b>PRIORITY FEE</b>\\nCurrent: <b>${label}</b>\\n${current === "custom" ? "Fixed fee" : "Maximum fee"}: ${Number(u.gas_max_lamports ?? 100000).toLocaleString("en-US")} lamports\\n\\nAuto uses Jupiter managed landing. Other levels use Jupiter's priority-fee transaction builder; the cap limits the priority fee, not the base network fee.`,
         new KB().text("⚙️ Auto", `gaslevel:${a}:auto`).text("🟢 Medium", `gaslevel:${a}:medium`).row()
           .text("🟠 High", `gaslevel:${a}:high`).text("🔴 Very High", `gaslevel:${a}:veryHigh`).row()
           .text("✏️ Custom Lamports", `gascustom:${a}`).row()
@@ -452,7 +452,7 @@ bot.on("callback_query:data", async (c) => {
       return await show(c, "⛽ Priority fee setting saved.", new KB()
         .text("⚙️ Gas Settings", `gas:${a}`).row().text("← TOKEN", `reopen:${a}`), msg);
     }
-    if (d === "gascustom") return await ask("gascustom", "Send the maximum priority fee in lamports (1,000–5,000,000). Example: 150000", "main", a);
+    if (d === "gascustom") return await ask("gascustom", "Send the fixed priority fee in lamports (1,000–5,000,000). Example: 150000", "main", a);
     if (d === "snipe") return await ask("snipe", "🎯 <b>CREATE SNIPE</b>\nSend the SOL amount to buy once this token has a live pool with at least $10,000 liquidity. Example: 0.05", "main", a);
     if (d === "limit") return await ask("limit", "⏱ <b>CREATE LIMIT ORDER</b>\nSend: BUY SOL_AMOUNT USD_PRICE or SELL PERCENT USD_PRICE\nExample: BUY 0.05 0.0004\nExample: SELL 50 0.0005", "main", a);
     if (d === "orders") {
@@ -584,7 +584,7 @@ bot.on("message:text", async (c) => {
       if (!Number.isSafeInteger(cap) || cap < 1000 || cap > 5_000_000)
         throw new Error("Enter a whole number from 1,000 to 5,000,000 lamports.");
       await db.query("UPDATE mx_users SET gas_level='custom',gas_max_lamports=$1 WHERE id=$2", [cap,id]);
-      return await show(c, `⛽ Custom priority-fee cap saved: ${cap.toLocaleString("en-US")} lamports.`,
+      return await show(c, `⛽ Custom fixed priority fee saved: ${cap.toLocaleString("en-US")} lamports.`,
         new KB().text("⚙️ Gas Settings", `gas:${p.arg}`).row().text("← TOKEN", `reopen:${p.arg}`), p.msg);
     }
     if (p.s === "customsell") {
