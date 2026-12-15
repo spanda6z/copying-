@@ -197,6 +197,7 @@ async function tokenScreen(c: Context, mint: string, u: any, msg?: number) {
   kb.text(`Ⓑ Slippage | ${u.slip ? u.slip + "%" : "Auto"}`, `slip:${mint}`)
     .text("Ⓑ Gas | Default", `gas:${mint}`).row()
     .text("⚙️ Snipe", `snipe:${mint}`).text("⚙️ Buy Limit", `limit:${mint}`).row()
+    .text("📋 Open Orders", `orders:${mint}`).row()
     .url("📈 Chart", `https://dexscreener.com/solana/${mint}`).text("← BACK", "main");
   await show(c, text, kb, msg);
 }
@@ -343,9 +344,19 @@ bot.on("callback_query:data", async (c) => {
     if (d === "gas") return await show(c,
       "Gas is currently handled by the swap provider's default transaction settings.",
       new KB().text("← BACK TO TOKEN", `reopen:${a}`), msg);
-    if (d === "snipe" || d === "limit") return await show(c,
-      d === "snipe" ? "Snipe execution is not configured yet; no order has been placed." : "Limit-order execution is not configured yet; no order has been placed.",
-      new KB().text("← BACK TO TOKEN", `reopen:${a}`), msg);
+    if (d === "snipe") return await ask("snipe", "🎯 <b>CREATE SNIPE</b>\nSend the SOL amount to buy once this token has a live pool with at least $10,000 liquidity. Example: 0.05", "main", a);
+    if (d === "limit") return await ask("limit", "⏱ <b>CREATE LIMIT ORDER</b>\nSend: BUY SOL_AMOUNT USD_PRICE or SELL PERCENT USD_PRICE\nExample: BUY 0.05 0.0004\nExample: SELL 50 0.0005", "main", a);
+    if (d === "orders") {
+      const rows = await q("SELECT id,kind,side,value,target_price,mint FROM mx_orders WHERE uid=$1 AND status='open' ORDER BY id DESC LIMIT 10", [id]);
+      const kb = new KB();
+      rows.forEach((o: any) => kb.text(`✖ Cancel #${o.id} · ${o.kind.toUpperCase()} ${o.side.toUpperCase()}`, `cancelorder:${o.id}`).row());
+      return await show(c, "<b>OPEN ORDERS</b>\\n" + (rows.map((o: any) => `#${o.id} ${o.kind} ${o.side} ${o.value} @ ${o.target_price ?? "pool launch"} · <code>${o.mint}</code>`).join("\\n") || "No open orders."), kb.text("← BACK", `reopen:${a ?? ""}`), msg);
+    }
+    if (d === "cancelorder") {
+      await db.query("UPDATE mx_orders SET status='cancelled' WHERE id=$1 AND uid=$2 AND status='open'", [a, id]);
+      return await show(c, "Order cancelled if it was still open.", back(), msg);
+    }
+
     if (d === "b" || d === "s") {
       const text = await trade(String(id), d === "b" ? "buy" : "sell", a, d === "b" ? Number(b) : Number(b) / 100);
       return await show(c, text, back());
@@ -428,6 +439,22 @@ bot.on("message:text", async (c) => {
       if (!(v >= min && v <= max)) throw new Error(`Choose ${min} to ${max}`);
       await db.query(`UPDATE mx_users SET ${p.s}=$1 WHERE id=$2`, [v, id]);
       return await settings(c, await user(id), p.msg);
+    }
+    if (p.s === "snipe") {
+      const amount = Number(a);
+      if (!(amount >= 0.001 && amount <= 10)) throw new Error("Enter a SOL amount from 0.001 to 10");
+      const [order] = await q("INSERT INTO mx_orders(uid,mint,kind,side,value,status) VALUES($1,$2,'snipe','buy',$3,'open') RETURNING id", [id,p.arg,amount]);
+      return await show(c, `🎯 Snipe order #${order.id} is armed. It will buy ${amount} SOL when a live Solana pool appears with at least $10,000 liquidity.\\nNo trade has been placed yet.`, new KB().text("Open Orders","orders").text("← TOKEN","reopen:"+p.arg), p.msg);
+    }
+    if (p.s === "limit") {
+      const parts = c.message.text.trim().split(/\\s+/);
+      const side = parts[0]?.toLowerCase();
+      const value = Number(parts[1]), target = Number(parts[2]);
+      if (!["buy","sell"].includes(side) || !(target > 0)) throw new Error("Use BUY SOL_AMOUNT USD_PRICE or SELL PERCENT USD_PRICE");
+      if (side === "buy" && !(value >= 0.001 && value <= 10)) throw new Error("Buy amount must be 0.001–10 SOL");
+      if (side === "sell" && !(value >= 1 && value <= 100)) throw new Error("Sell percentage must be 1–100");
+      const [order] = await q("INSERT INTO mx_orders(uid,mint,kind,side,value,target_price,status) VALUES($1,$2,'limit',$3,$4,$5,'open') RETURNING id", [id,p.arg,side,side === "sell" ? value/100 : value,target]);
+      return await show(c, `⏱ Limit order #${order.id} created.\\n${side.toUpperCase()} trigger: ${target}\\nIt will execute automatically when the market reaches your target.`, new KB().text("Open Orders","orders").text("← TOKEN","reopen:"+p.arg), p.msg);
     }
     if (p.s === "customsell") {
       const pct = Number(a);
@@ -539,6 +566,52 @@ async function watch() {
   }
 }
 
+// ---------- conditional order engine ----------
+async function processOrders() {
+  const rows = await q("SELECT * FROM mx_orders WHERE status='open' ORDER BY created_at ASC LIMIT 30");
+  for (const o of rows) {
+    try {
+      const u = await user(o.uid);
+      if (!u?.pub || !u?.secret) {
+        await db.query("UPDATE mx_orders SET status='failed',error=$2 WHERE id=$1", [o.id,"Wallet unavailable"]);
+        continue;
+      }
+      const response = await fetch(`https://api.dexscreener.com/token-pairs/v1/solana/${o.mint}`);
+      if (!response.ok) continue;
+      const pairs: any[] = await response.json();
+      const pair = (pairs ?? []).filter((p: any) =>
+        (p.baseToken?.address === o.mint || p.quoteToken?.address === o.mint) &&
+        Number(p.liquidity?.usd ?? 0) > 0
+      ).sort((a: any,b: any) => Number(b.liquidity?.usd ?? 0)-Number(a.liquidity?.usd ?? 0))[0];
+      if (!pair) continue;
+      const price = Number(pair.priceUsd ?? 0);
+      const liquidity = Number(pair.liquidity?.usd ?? 0);
+      const ready = o.kind === "snipe"
+        ? liquidity >= 10_000
+        : price > 0 && (o.side === "buy" ? price <= Number(o.target_price) : price >= Number(o.target_price));
+      if (!ready) continue;
+      const claimed = await db.query("UPDATE mx_orders SET status='executing' WHERE id=$1 AND status='open'", [o.id]);
+      if (!claimed.rowCount) continue;
+      try {
+        const result = await trade(String(o.uid), o.side, o.mint, Number(o.value), o.kind);
+        await db.query("UPDATE mx_orders SET status='executed',executed_at=now() WHERE id=$1", [o.id]);
+        await bot.api.sendMessage(o.uid, `🤖 <b>${o.kind.toUpperCase()} EXECUTED</b>\\n${result}`, opts(back()));
+      } catch (e: any) {
+        await db.query("UPDATE mx_orders SET status='failed',error=$2 WHERE id=$1", [o.id,String(e.message).slice(0,500)]);
+        await bot.api.sendMessage(o.uid, `❌ ${o.kind.toUpperCase()} order #${o.id} failed: ${esc(e.message)}`).catch(() => {});
+      }
+    } catch (e: any) {
+      console.error("Order worker:", o.id, e.message);
+    }
+  }
+}
+async function orderLoop() {
+  for (;;) {
+    try { await processOrders(); } catch (e) { console.error("Order loop:", e); }
+    await new Promise(r => setTimeout(r, 5000));
+  }
+}
+
 // ---------- boot ----------
 await db.query(`
   CREATE TABLE IF NOT EXISTS mx_users(id BIGINT PRIMARY KEY, pub TEXT, secret TEXT,
@@ -555,12 +628,18 @@ await db.query(`
   ALTER TABLE mx_trades ADD COLUMN IF NOT EXISTS sol NUMERIC DEFAULT 0;
   ALTER TABLE mx_trades ADD COLUMN IF NOT EXISTS kind TEXT DEFAULT 'manual';
   CREATE TABLE IF NOT EXISTS mx_snapshots(uid BIGINT, day DATE, usd NUMERIC, PRIMARY KEY(uid, day));
-  CREATE TABLE IF NOT EXISTS mx_watchlist(uid BIGINT, mint TEXT, created_at TIMESTAMPTZ DEFAULT now(), PRIMARY KEY(uid,mint));`);
+  CREATE TABLE IF NOT EXISTS mx_watchlist(uid BIGINT, mint TEXT, created_at TIMESTAMPTZ DEFAULT now(), PRIMARY KEY(uid,mint));
+  CREATE TABLE IF NOT EXISTS mx_orders(id BIGSERIAL PRIMARY KEY, uid BIGINT NOT NULL, mint TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('snipe','limit')), side TEXT NOT NULL CHECK(side IN ('buy','sell')),
+    value NUMERIC NOT NULL, target_price NUMERIC, status TEXT NOT NULL DEFAULT 'open',
+    created_at TIMESTAMPTZ DEFAULT now(), executed_at TIMESTAMPTZ, error TEXT);
+  CREATE INDEX IF NOT EXISTS mx_orders_open_idx ON mx_orders(status,created_at);`);
 await bot.api.setMyName("Mirror X").catch(() => {});
 await bot.api.setMyDescription("WELCOME TO MIRROR X\nSolana trading and copy trading\nYour wallet, your limits\nTap Start to begin")
   .catch(() => {});
 bot.catch((e) => console.error(e.error));
 watch().catch(console.error);
+orderLoop().catch(console.error);
 refreshPrice();
 setInterval(refreshPrice, 60_000);
 bot.start();
