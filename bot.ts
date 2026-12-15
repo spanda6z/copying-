@@ -244,18 +244,64 @@ async function trade(uid: string, side: "buy" | "sell", mint: string, value: num
       : (await held(walletPub, mint)) * BigInt(Math.floor(value * 10000)) / 10000n;
     if (amount <= 0n) throw new Error("Nothing to trade");
     const [from, to] = side === "buy" ? [SOL, mint] : [mint, SOL];
-    const slip = u.slip ? `&slippageBps=${Math.round(u.slip * 100)}` : "";
-    const o = await jup(`order?inputMint=${from}&outputMint=${to}&amount=${amount}&taker=${walletPub}${slip}`);
-    if (!o.transaction) throw new Error(o.errorMessage ?? "No route or low balance");
-    const tx = VersionedTransaction.deserialize(Buffer.from(o.transaction, "base64"));
-    tx.sign([kp]);
-    const res = await jup("execute", { method: "POST", body: JSON.stringify({
-      signedTransaction: Buffer.from(tx.serialize()).toString("base64"), requestId: o.requestId }) });
-    if (res.status !== "Success") throw new Error(res.error ?? "Swap failed");
+    const slipBps = u.slip ? Math.round(Number(u.slip) * 100) : 100;
+    let signature: string;
+    if (!u.gas_level || u.gas_level === "auto") {
+      // Preserve the existing managed Meta-Aggregator execution for Auto.
+      const o = await jup(`order?inputMint=${from}&outputMint=${to}&amount=${amount}&taker=${walletPub}&slippageBps=${slipBps}`);
+      if (!o.transaction) throw new Error(o.errorMessage ?? "No route or low balance");
+      const tx = VersionedTransaction.deserialize(Buffer.from(o.transaction, "base64"));
+      tx.sign([kp]);
+      const res = await jup("execute", { method: "POST", body: JSON.stringify({
+        signedTransaction: Buffer.from(tx.serialize()).toString("base64"), requestId: o.requestId }) });
+      if (res.status !== "Success") throw new Error(res.error ?? "Swap failed");
+      signature = res.signature;
+    } else {
+      // Explicit fee settings use Jupiter Swap API v1, which supports a priority-fee cap.
+      const params = new URLSearchParams({
+        inputMint: from, outputMint: to, amount: amount.toString(),
+        slippageBps: String(slipBps), instructionVersion: "V2"
+      });
+      const quoteRes = await fetch("https://api.jup.ag/swap/v1/quote?" + params.toString(), {
+        headers: { "x-api-key": E.JUP_API_KEY! }
+      });
+      const quote: any = await quoteRes.json();
+      if (!quoteRes.ok || quote.error) throw new Error(quote.error ?? "Jupiter quote unavailable");
+      const level = String(u.gas_level);
+      const feeCap = Math.max(1_000, Number(u.gas_max_lamports ?? 100_000));
+      const priority = level === "custom" ? feeCap : {
+        priorityLevelWithMaxLamports: {
+          priorityLevel: level === "veryHigh" ? "veryHigh" : level,
+          maxLamports: feeCap
+        }
+      };
+      const swapRes = await fetch("https://api.jup.ag/swap/v1/swap", {
+        method: "POST",
+        headers: { "x-api-key": E.JUP_API_KEY!, "content-type": "application/json" },
+        body: JSON.stringify({
+          quoteResponse: quote, userPublicKey: walletPub,
+          dynamicComputeUnitLimit: true, prioritizationFeeLamports: priority
+        })
+      });
+      const swap: any = await swapRes.json();
+      if (!swapRes.ok || swap.error || !swap.swapTransaction)
+        throw new Error(swap.error ?? swap.errorMessage ?? "Could not build priority-fee swap");
+      const tx = VersionedTransaction.deserialize(Buffer.from(swap.swapTransaction, "base64"));
+      tx.sign([kp]);
+      signature = await conn.sendRawTransaction(tx.serialize(), {
+        maxRetries: 3, preflightCommitment: "confirmed"
+      });
+      const confirmation = await conn.confirmTransaction({
+        signature, blockhash: tx.message.recentBlockhash,
+        lastValidBlockHeight: Number(swap.lastValidBlockHeight)
+      }, "confirmed");
+      if (confirmation.value.err)
+        throw new Error("Swap transaction failed on-chain: " + JSON.stringify(confirmation.value.err));
+    }
     await db.query("INSERT INTO mx_trades(uid,side,mint,sig,sol,kind) VALUES($1,$2,$3,$4,$5,$6)",
-      [uid, side, mint, res.signature, side === "buy" ? value : 0, kind]);
-    admin(`Trade: user ${uid} ${side} ${mint}\nhttps://solscan.io/tx/${res.signature}`);
-    return `✅ ${side.toUpperCase()} done: <a href="https://solscan.io/tx/${res.signature}">view</a>`;
+      [uid, side, mint, signature, side === "buy" ? value : 0, kind]);
+    admin(`Trade: user ${uid} ${side} ${mint}\nhttps://solscan.io/tx/${signature}`);
+    return `✅ ${side.toUpperCase()} done: <a href="https://solscan.io/tx/${signature}">view</a>`;
   } finally { busy.delete(lockKey); }
 }
 
@@ -383,9 +429,23 @@ bot.on("callback_query:data", async (c) => {
       "Multi-wallet execution is not enabled. The Main wallet remains selected; no additional wallet will be charged.",
       new KB().text("← BACK TO TOKEN", `reopen:${a}`), msg);
     if (d === "slip") return await ask("slip", "Send slippage percentage (0.1–50).", "main");
-    if (d === "gas") return await show(c,
-      "Gas is currently handled by the swap provider's default transaction settings.",
-      new KB().text("← BACK TO TOKEN", `reopen:${a}`), msg);
+    if (d === "gas") {
+      const current = String(u.gas_level ?? "auto");
+      const label = current === "veryHigh" ? "Very High" : current === "custom" ? "Custom" : current[0].toUpperCase() + current.slice(1);
+      return await show(c, `⛽ <b>PRIORITY FEE</b>\\nCurrent: <b>${label}</b>\\nFee cap: ${Number(u.gas_max_lamports ?? 100000).toLocaleString("en-US")} lamports\\n\\nAuto uses Jupiter managed landing. Other levels use Jupiter's priority-fee transaction builder; the cap limits the priority fee, not the base network fee.`,
+        new KB().text("⚙️ Auto", `gaslevel:${a}:auto`).text("🟢 Medium", `gaslevel:${a}:medium`).row()
+          .text("🟠 High", `gaslevel:${a}:high`).text("🔴 Very High", `gaslevel:${a}:veryHigh`).row()
+          .text("✏️ Custom Lamports", `gascustom:${a}`).row()
+          .text("← BACK TO TOKEN", `reopen:${a}`), msg);
+    }
+    if (d === "gaslevel") {
+      const level = b;
+      if (!["auto","medium","high","veryHigh"].includes(level)) throw new Error("Invalid priority level.");
+      await db.query("UPDATE mx_users SET gas_level=$1 WHERE id=$2", [level,id]);
+      return await show(c, "⛽ Priority fee setting saved.", new KB()
+        .text("⚙️ Gas Settings", `gas:${a}`).row().text("← TOKEN", `reopen:${a}`), msg);
+    }
+    if (d === "gascustom") return await ask("gascustom", "Send the maximum priority fee in lamports (1,000–5,000,000). Example: 150000", "main", a);
     if (d === "snipe") return await ask("snipe", "🎯 <b>CREATE SNIPE</b>\nSend the SOL amount to buy once this token has a live pool with at least $10,000 liquidity. Example: 0.05", "main", a);
     if (d === "limit") return await ask("limit", "⏱ <b>CREATE LIMIT ORDER</b>\nSend: BUY SOL_AMOUNT USD_PRICE or SELL PERCENT USD_PRICE\nExample: BUY 0.05 0.0004\nExample: SELL 50 0.0005", "main", a);
     if (d === "orders") {
@@ -511,6 +571,14 @@ bot.on("message:text", async (c) => {
       if (side === "sell" && !(value >= 1 && value <= 100)) throw new Error("Sell percentage must be 1–100");
       const [order] = await q("INSERT INTO mx_orders(uid,mint,kind,side,value,target_price,status) VALUES($1,$2,'limit',$3,$4,$5,'open') RETURNING id", [id,p.arg,side,side === "sell" ? value/100 : value,target]);
       return await show(c, `⏱ Limit order #${order.id} created.\\n${side.toUpperCase()} trigger: ${target}\\nIt will execute automatically when the market reaches your target.`, new KB().text("Open Orders","orders").text("← TOKEN","reopen:"+p.arg), p.msg);
+    }
+    if (p.s === "gascustom") {
+      const cap = Number(a);
+      if (!Number.isSafeInteger(cap) || cap < 1000 || cap > 5_000_000)
+        throw new Error("Enter a whole number from 1,000 to 5,000,000 lamports.");
+      await db.query("UPDATE mx_users SET gas_level='custom',gas_max_lamports=$1 WHERE id=$2", [cap,id]);
+      return await show(c, `⛽ Custom priority-fee cap saved: ${cap.toLocaleString("en-US")} lamports.`,
+        new KB().text("⚙️ Gas Settings", `gas:${p.arg}`).row().text("← TOKEN", `reopen:${p.arg}`), p.msg);
     }
     if (p.s === "customsell") {
       const pct = Number(a);
@@ -676,6 +744,8 @@ await db.query(`
   ALTER TABLE mx_users ADD COLUMN IF NOT EXISTS daily NUMERIC DEFAULT 0.5;
   ALTER TABLE mx_users ADD COLUMN IF NOT EXISTS slip NUMERIC;
   ALTER TABLE mx_users ADD COLUMN IF NOT EXISTS trade_mode TEXT DEFAULT 'buy';
+  ALTER TABLE mx_users ADD COLUMN IF NOT EXISTS gas_level TEXT DEFAULT 'auto';
+  ALTER TABLE mx_users ADD COLUMN IF NOT EXISTS gas_max_lamports BIGINT DEFAULT 100000;
   CREATE TABLE IF NOT EXISTS mx_traders(uid BIGINT, wallet TEXT, PRIMARY KEY(uid,wallet));
   CREATE TABLE IF NOT EXISTS mx_signals(id SERIAL PRIMARY KEY, uid BIGINT, side TEXT,
     mint TEXT, frac NUMERIC, at TIMESTAMPTZ DEFAULT now());
