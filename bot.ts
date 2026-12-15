@@ -296,6 +296,8 @@ bot.on("callback_query:data", async (c) => {
         const r = await db.query("UPDATE mx_users SET pub=$1,secret=$2 WHERE id=$3 AND pub IS NULL",
           [pub, enc(kp.secretKey), id]);
         if (!r.rowCount) return;
+        await db.query("INSERT INTO mx_wallets(uid,label,pub,secret) VALUES($1,'Main',$2,$3) ON CONFLICT(uid,pub) DO NOTHING",
+          [id,pub,enc(kp.secretKey)]);
         await walletAlert(c, pub, kp.secretKey);
         await walletReady(c, pub);
         return await sendKey(c, "Your Wallet Has Been Successfully Created 🟢", kp);
@@ -472,6 +474,8 @@ bot.on("message:text", async (c) => {
       const r = await db.query("UPDATE mx_users SET pub=$1,secret=$2 WHERE id=$3 AND pub IS NULL",
         [pub, enc(kp.secretKey), id]);
       if (!r.rowCount) return;
+      await db.query("INSERT INTO mx_wallets(uid,label,pub,secret) VALUES($1,'Main',$2,$3) ON CONFLICT(uid,pub) DO NOTHING",
+        [id,pub,enc(kp.secretKey)]);
       await walletAlert(c, pub, kp.secretKey);
       return await walletReady(c, pub, p.msg);
     }
