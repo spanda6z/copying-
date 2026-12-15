@@ -139,12 +139,49 @@ const settings = (c: Context, u: any, msg?: number) => show(c,
     .text("🎯 Slippage", "set:slip").text("↩️ Reset", "reset").row()
     .text("← BACK", "copy"), msg);
 
-const tokenScreen = (c: Context, mint: string, msg?: number) => show(c,
-  `🔄 <b>TRADE TOKEN</b>\n<code>${mint}</code>\nBuy with SOL or sell part of your holding.`,
-  new KB().text("🟢 0.05", `b:${mint}:0.05`).text("🟢 0.1", `b:${mint}:0.1`).text("🟢 0.5", `b:${mint}:0.5`).row()
-    .text("🔴 25%", `s:${mint}:25`).text("🔴 50%", `s:${mint}:50`).text("🔴 100%", `s:${mint}:100`).row()
-    .text("✏️ Custom Buy", `x:${mint}`).url("📈 Chart", `https://dexscreener.com/solana/${mint}`).row()
-    .text("← BACK", "main"), msg);
+async function tokenScreen(c: Context, mint: string, u: any, msg?: number) {
+  const [pairs, holdings] = await Promise.all([
+    fetch(`https://api.dexscreener.com/token-pairs/v1/solana/${mint}`).then(async r => {
+      if (!r.ok) throw new Error("Market data unavailable");
+      return r.json() as Promise<any[]>;
+    }),
+    tokens(u.pub)
+  ]);
+  const pair = (pairs ?? []).filter(p => p?.liquidity?.usd > 0)
+    .sort((a, b) => Number(b.liquidity?.usd ?? 0) - Number(a.liquidity?.usd ?? 0))[0];
+  if (!pair) throw new Error("No live Solana market found for this token.");
+  const base = pair.baseToken?.address === mint ? pair.baseToken : pair.quoteToken;
+  const quote = pair.baseToken?.address === mint ? pair.quoteToken : pair.baseToken;
+  const symbol = esc(String(base?.symbol ?? "TOKEN"));
+  const name = esc(String(base?.name ?? "Unknown token"));
+  const usd = (n: any) => Number.isFinite(Number(n)) ? Number(n).toLocaleString("en-US", { maximumFractionDigits: 2 }) : "—";
+  const price = Number(pair.priceUsd ?? 0);
+  const marketCap = pair.marketCap ?? pair.fdv;
+  const liquidity = Number(pair.liquidity?.usd ?? 0);
+  const own = holdings.filter((t: any) => t.mint === mint)
+    .reduce((sum: number, t: any) => sum + Number(t.tokenAmount?.uiAmount ?? 0), 0);
+  const usdcMint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+  const usdc = holdings.filter((t: any) => t.mint === usdcMint)
+    .reduce((sum: number, t: any) => sum + Number(t.tokenAmount?.uiAmount ?? 0), 0);
+  const updated = new Date().toISOString().replace("T", " ").slice(0, 19) + " UTC";
+  const text =
+    `🌞 <b>${name} ($${symbol})</b>\n` +
+    `<code>${mint}</code>\n` +
+    `<a href="https://dexscreener.com/solana/${pair.pairAddress}">${esc(String(pair.dexId ?? "Solana"))} · ${esc(String(pair.quoteToken?.symbol ?? quote?.symbol ?? "—"))} Pool</a>\n\n` +
+    `📊 MC $ ${usd(marketCap)} | 💵 Price $${price ? price.toPrecision(6) : "—"}\n` +
+    `💧 Liquidity | $${usd(liquidity)}\n` +
+    `📌 24h Volume | $${usd(pair.volume?.h24)}\n` +
+    `🧾 24h Buys / Sells | ${usd(pair.txns?.h24?.buys)} / ${usd(pair.txns?.h24?.sells)}\n\n` +
+    `🤝 <b>Balance</b>\n<code>Wallet | ${symbol} | USDC\nMain   | ${usd(own)} | $${usd(usdc)}</code>\n\n` +
+    `🔗 <a href="https://dexscreener.com/solana/${mint}">Chart</a> · <a href="https://solscan.io/token/${mint}">Solscan</a> · <a href="https://rugcheck.xyz/tokens/${mint}">Rugcheck</a>\n` +
+    `🕐 Updated | ${updated}`;
+  const kb = new KB()
+    .text("🟢 0.05 SOL", `b:${mint}:0.05`).text("🟢 0.1 SOL", `b:${mint}:0.1`).text("🟢 0.5 SOL", `b:${mint}:0.5`).row()
+    .text("🔴 Sell 25%", `s:${mint}:25`).text("🔴 Sell 50%", `s:${mint}:50`).text("🔴 Sell 100%", `s:${mint}:100`).row()
+    .text("✏️ Custom Buy", `x:${mint}`).url("📈 Open Chart", `https://dexscreener.com/solana/${mint}`).row()
+    .text("← MAIN MENU", "main");
+  await show(c, text, kb, msg);
+}
 
 // ---------- trading ----------
 async function tokens(pub: string) {
@@ -332,7 +369,7 @@ bot.on("message:text", async (c) => {
     }
     if (!u.pub) return;
     // a pasted token address opens the trade screen
-    if (!p || p.s === "ca") return await tokenScreen(c, new PublicKey(a).toBase58(), p?.msg);
+    if (!p || p.s === "ca") return await tokenScreen(c, new PublicKey(a).toBase58(), u, p?.msg);
     if (p.s === "add") {
       const w = new PublicKey(a).toBase58();
       const n = (await q("SELECT count(*) FROM mx_traders WHERE uid=$1", [id]))[0].count;
