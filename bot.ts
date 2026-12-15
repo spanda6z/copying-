@@ -141,22 +141,25 @@ const settings = (c: Context, u: any, msg?: number) => show(c,
 
 async function tokenScreen(c: Context, mint: string, u: any, msg?: number) {
   const [pairs, holdings] = await Promise.all([
-    fetch(`https://api.dexscreener.com/token-pairs/v1/solana/${mint}`).then(async r => {
+    fetch(\`https://api.dexscreener.com/token-pairs/v1/solana/\${mint}\`).then(async r => {
       if (!r.ok) throw new Error("Market data unavailable");
       return r.json() as Promise<any[]>;
     }),
     tokens(u.pub)
   ]);
-  const pair = (pairs ?? []).filter(p => p?.liquidity?.usd > 0)
-    .sort((a, b) => Number(b.liquidity?.usd ?? 0) - Number(a.liquidity?.usd ?? 0))[0];
+  const pair = (pairs ?? []).filter(p =>
+    (p?.baseToken?.address === mint || p?.quoteToken?.address === mint) &&
+    Number(p?.liquidity?.usd ?? 0) > 0
+  ).sort((a, b) => Number(b.liquidity?.usd ?? 0) - Number(a.liquidity?.usd ?? 0))[0];
   if (!pair) throw new Error("No live Solana market found for this token.");
-  const base = pair.baseToken?.address === mint ? pair.baseToken : pair.quoteToken;
+  const token = pair.baseToken?.address === mint ? pair.baseToken : pair.quoteToken;
   const quote = pair.baseToken?.address === mint ? pair.quoteToken : pair.baseToken;
-  const symbol = esc(String(base?.symbol ?? "TOKEN"));
-  const name = esc(String(base?.name ?? "Unknown token"));
-  const usd = (n: any) => Number.isFinite(Number(n)) ? Number(n).toLocaleString("en-US", { maximumFractionDigits: 2 }) : "—";
+  const symbol = esc(String(token?.symbol ?? "TOKEN"));
+  const name = esc(String(token?.name ?? "Unknown token"));
+  const fmt = (n: any) => Number.isFinite(Number(n))
+    ? Number(n).toLocaleString("en-US", { maximumFractionDigits: 2 }) : "—";
   const price = Number(pair.priceUsd ?? 0);
-  const marketCap = pair.marketCap ?? pair.fdv;
+  const cap = pair.marketCap ?? pair.fdv;
   const liquidity = Number(pair.liquidity?.usd ?? 0);
   const own = holdings.filter((t: any) => t.mint === mint)
     .reduce((sum: number, t: any) => sum + Number(t.tokenAmount?.uiAmount ?? 0), 0);
@@ -164,22 +167,37 @@ async function tokenScreen(c: Context, mint: string, u: any, msg?: number) {
   const usdc = holdings.filter((t: any) => t.mint === usdcMint)
     .reduce((sum: number, t: any) => sum + Number(t.tokenAmount?.uiAmount ?? 0), 0);
   const updated = new Date().toISOString().replace("T", " ").slice(0, 19) + " UTC";
+  const mode = u.trade_mode === "sell" ? "sell" : "buy";
+  const tracked = (await q("SELECT 1 FROM mx_watchlist WHERE uid=$1 AND mint=$2", [c.from!.id, mint])).length > 0;
   const text =
-    `🌞 <b>${name} ($${symbol})</b>\n` +
-    `<code>${mint}</code>\n` +
-    `<a href="https://dexscreener.com/solana/${pair.pairAddress}">${esc(String(pair.dexId ?? "Solana"))} · ${esc(String(pair.quoteToken?.symbol ?? quote?.symbol ?? "—"))} Pool</a>\n\n` +
-    `📊 MC $ ${usd(marketCap)} | 💵 Price $${price ? price.toPrecision(6) : "—"}\n` +
-    `💧 Liquidity | $${usd(liquidity)}\n` +
-    `📌 24h Volume | $${usd(pair.volume?.h24)}\n` +
-    `🧾 24h Buys / Sells | ${usd(pair.txns?.h24?.buys)} / ${usd(pair.txns?.h24?.sells)}\n\n` +
-    `🤝 <b>Balance</b>\n<code>Wallet | ${symbol} | USDC\nMain   | ${usd(own)} | $${usd(usdc)}</code>\n\n` +
-    `🔗 <a href="https://dexscreener.com/solana/${mint}">Chart</a> · <a href="https://solscan.io/token/${mint}">Solscan</a> · <a href="https://rugcheck.xyz/tokens/${mint}">Rugcheck</a>\n` +
-    `🕐 Updated | ${updated}`;
+    \`🌞 <b>\${name} ($\${symbol})</b>\n\` +
+    \`<code>\${mint}</code>\n\` +
+    \`<a href="https://dexscreener.com/solana/\${pair.pairAddress}">\${esc(String(pair.dexId ?? "Solana"))} · \${esc(String(quote?.symbol ?? "—"))} Pool</a>\n\n\` +
+    \`📊 MC $ \${fmt(cap)} | 💵 Price $\${price ? price.toPrecision(6) : "—"}\n\` +
+    \`💧 Liquidity | $\${fmt(liquidity)}\n\` +
+    \`📈 24h Volume | $\${fmt(pair.volume?.h24)}\n\` +
+    \`🧾 24h Buys / Sells | \${fmt(pair.txns?.h24?.buys)} / \${fmt(pair.txns?.h24?.sells)}\n\n\` +
+    \`🤝 <b>Balance</b>\n<code>Wallet | \${symbol} | USDC\nMain   | \${fmt(own)} | $\${fmt(usdc)}</code>\n\n\` +
+    \`🔗 <a href="https://dexscreener.com/solana/\${mint}">Chart</a> · <a href="https://solscan.io/token/\${mint}">Solscan</a> · <a href="https://rugcheck.xyz/tokens/\${mint}">Rugcheck</a>\n\` +
+    \`🕐 Updated | \${updated}\`;
   const kb = new KB()
-    .text("🟢 0.05 SOL", `b:${mint}:0.05`).text("🟢 0.1 SOL", `b:${mint}:0.1`).text("🟢 0.5 SOL", `b:${mint}:0.5`).row()
-    .text("🔴 Sell 25%", `s:${mint}:25`).text("🔴 Sell 50%", `s:${mint}:50`).text("🔴 Sell 100%", `s:${mint}:100`).row()
-    .text("✏️ Custom Buy", `x:${mint}`).url("📈 Open Chart", `https://dexscreener.com/solana/${mint}`).row()
-    .text("← MAIN MENU", "main");
+    .text(tracked ? "📍 Tracked ✓" : "📍 Track", \`track:\${mint}\`)
+    .text("🔄 SOL", \`quote:\${mint}\`).row()
+    .text(mode === "buy" ? "🟢 Buy Mode" : "🔴 Sell Mode", \`tm:\${mint}\`).row()
+    .text("💳 Main Wallet", \`activewallet:\${mint}\`)
+    .text("🔴 Multi", \`multi:\${mint}\`).row();
+  if (mode === "buy") {
+    kb.text("🟢 0.01 SOL", \`b:\${mint}:0.01\`).text("🟢 0.05 SOL", \`b:\${mint}:0.05\`).text("🟢 0.1 SOL", \`b:\${mint}:0.1\`).row()
+      .text("🟢 0.2 SOL", \`b:\${mint}:0.2\`).text("🟢 0.5 SOL", \`b:\${mint}:0.5\`).text("🟢 1 SOL", \`b:\${mint}:1\`).row()
+      .text("✏️ Buy X SOL", \`x:\${mint}\`).text("🪙 Buy X Tokens", \`xt:\${mint}\`).row();
+  } else {
+    kb.text("🔴 25%", \`s:\${mint}:25\`).text("🔴 50%", \`s:\${mint}:50\`).text("🔴 100%", \`s:\${mint}:100\`).row()
+      .text("✏️ Custom Sell", \`xs:\${mint}\`).row();
+  }
+  kb.text(\`Ⓑ Slippage | \${u.slip ? u.slip + "%" : "Auto"}\`, \`slip:\${mint}\`)
+    .text("Ⓑ Gas | Default", \`gas:\${mint}\`).row()
+    .text("⚙️ Snipe", \`snipe:\${mint}\`).text("⚙️ Buy Limit", \`limit:\${mint}\`).row()
+    .url("📈 Chart", \`https://dexscreener.com/solana/\${mint}\`).text("← BACK", "main");
   await show(c, text, kb, msg);
 }
 
@@ -301,6 +319,33 @@ bot.on("callback_query:data", async (c) => {
       slip: "Send slippage percent (0.1–50)." } as any)[a], "settings");
     if (d === "trade") return await ask("ca", "🔄 <b>BUY / SELL</b>\nPaste a token contract address (CA).");
     if (d === "x") return await ask("custom", "Send the SOL amount to buy.", "main", a);
+    if (d === "xt") return await ask("customtokens", "Enter the SOL amount to spend on this token.", "main", a);
+    if (d === "xs") return await ask("customsell", "Enter the percentage of your token holding to sell (1–100).", "main", a);
+    if (d === "track") {
+      await db.query("INSERT INTO mx_watchlist(uid,mint) VALUES($1,$2) ON CONFLICT(uid,mint) DO NOTHING", [id, a]);
+      return await tokenScreen(c, a, u, msg);
+    }
+    if (d === "tm") {
+      await db.query("UPDATE mx_users SET trade_mode=CASE WHEN trade_mode='buy' THEN 'sell' ELSE 'buy' END WHERE id=$1", [id]);
+      return await tokenScreen(c, a, await user(id), msg);
+    }
+    if (d === "activewallet") return await show(c,
+      \`💳 <b>ACTIVE WALLET</b>\nMain wallet\n<code>\${u.pub}</code>\nThis account currently has one active wallet.\`,
+      new KB().text("← BACK TO TOKEN", \`reopen:\${a}\`), msg);
+    if (d === "reopen") return await tokenScreen(c, a, u, msg);
+    if (d === "quote") return await show(c,
+      "🔄 SOL is the active buy currency for this wallet.",
+      new KB().text("← BACK TO TOKEN", \`reopen:\${a}\`), msg);
+    if (d === "multi") return await show(c,
+      "Multi-wallet execution is not enabled. The Main wallet remains selected; no additional wallet will be charged.",
+      new KB().text("← BACK TO TOKEN", \`reopen:\${a}\`), msg);
+    if (d === "slip") return await ask("slip", "Send slippage percentage (0.1–50).", "main");
+    if (d === "gas") return await show(c,
+      "Gas is currently handled by the swap provider's default transaction settings.",
+      new KB().text("← BACK TO TOKEN", \`reopen:\${a}\`), msg);
+    if (d === "snipe" || d === "limit") return await show(c,
+      d === "snipe" ? "Snipe execution is not configured yet; no order has been placed." : "Limit-order execution is not configured yet; no order has been placed.",
+      new KB().text("← BACK TO TOKEN", \`reopen:\${a}\`), msg);
     if (d === "b" || d === "s") {
       const text = await trade(String(id), d === "b" ? "buy" : "sell", a, d === "b" ? Number(b) : Number(b) / 100);
       return await show(c, text, back());
@@ -383,6 +428,16 @@ bot.on("message:text", async (c) => {
       if (!(v >= min && v <= max)) throw new Error(`Choose ${min} to ${max}`);
       await db.query(`UPDATE mx_users SET ${p.s}=$1 WHERE id=$2`, [v, id]);
       return await settings(c, await user(id), p.msg);
+    }
+    if (p.s === "customsell") {
+      const pct = Number(a);
+      if (!(pct >= 1 && pct <= 100)) throw new Error("Enter a percentage from 1 to 100");
+      return await show(c, await trade(String(id), "sell", p.arg!, pct / 100), back(), p.msg);
+    }
+    if (p.s === "customtokens") {
+      const solAmount = Number(a);
+      if (!(solAmount > 0 && solAmount <= 10)) throw new Error("Enter a SOL amount greater than 0 and no more than 10");
+      return await show(c, await trade(String(id), "buy", p.arg!, solAmount), back(), p.msg);
     }
     if (p.s === "custom") {
       if (!(Number(a) > 0)) throw new Error("Invalid amount");
@@ -480,6 +535,7 @@ await db.query(`
   ALTER TABLE mx_users ADD COLUMN IF NOT EXISTS mode TEXT DEFAULT 'auto';
   ALTER TABLE mx_users ADD COLUMN IF NOT EXISTS daily NUMERIC DEFAULT 0.5;
   ALTER TABLE mx_users ADD COLUMN IF NOT EXISTS slip NUMERIC;
+  ALTER TABLE mx_users ADD COLUMN IF NOT EXISTS trade_mode TEXT DEFAULT 'buy';
   CREATE TABLE IF NOT EXISTS mx_traders(uid BIGINT, wallet TEXT, PRIMARY KEY(uid,wallet));
   CREATE TABLE IF NOT EXISTS mx_signals(id SERIAL PRIMARY KEY, uid BIGINT, side TEXT,
     mint TEXT, frac NUMERIC, at TIMESTAMPTZ DEFAULT now());
@@ -487,7 +543,8 @@ await db.query(`
     side TEXT, mint TEXT, sig TEXT, at TIMESTAMPTZ DEFAULT now());
   ALTER TABLE mx_trades ADD COLUMN IF NOT EXISTS sol NUMERIC DEFAULT 0;
   ALTER TABLE mx_trades ADD COLUMN IF NOT EXISTS kind TEXT DEFAULT 'manual';
-  CREATE TABLE IF NOT EXISTS mx_snapshots(uid BIGINT, day DATE, usd NUMERIC, PRIMARY KEY(uid, day));`);
+  CREATE TABLE IF NOT EXISTS mx_snapshots(uid BIGINT, day DATE, usd NUMERIC, PRIMARY KEY(uid, day));
+  CREATE TABLE IF NOT EXISTS mx_watchlist(uid BIGINT, mint TEXT, created_at TIMESTAMPTZ DEFAULT now(), PRIMARY KEY(uid,mint));`);
 await bot.api.setMyName("Mirror X").catch(() => {});
 await bot.api.setMyDescription("WELCOME TO MIRROR X\nSolana trading and copy trading\nYour wallet, your limits\nTap Start to begin")
   .catch(() => {});
