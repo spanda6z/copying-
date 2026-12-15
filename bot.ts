@@ -653,8 +653,26 @@ async function copy(sig: string, target: string) {
         // Passive wallet tracking is independent of copy-trading being enabled.
         if (!f.copy) {
           const action = side === "buy" ? "🟢 BUY" : "🔴 SELL";
+          const tokenPairs: any[] = await fetch(`https://api.dexscreener.com/token-pairs/v1/solana/${mint}`)
+            .then(async r => r.ok ? r.json() : []);
+          const tokenPair = (tokenPairs ?? []).filter((p: any) =>
+            p?.baseToken?.address === mint || p?.quoteToken?.address === mint
+          ).sort((a: any, b: any) =>
+            Number(b?.liquidity?.usd ?? 0) - Number(a?.liquidity?.usd ?? 0)
+          )[0];
+          const tokenInfo = tokenPair?.baseToken?.address === mint
+            ? tokenPair.baseToken : tokenPair?.quoteToken?.address === mint
+              ? tokenPair.quoteToken : null;
+          const tokenLabel = tokenInfo
+            ? `${String(tokenInfo.name ?? "Unknown token")} (${String(tokenInfo.symbol ?? "TOKEN")})`
+            : short(mint);
+          const tokenDecimals = [...(tx.meta!.preTokenBalances ?? []), ...(tx.meta!.postTokenBalances ?? [])]
+            .find((b: any) => b.mint === mint && b.owner === target)?.uiTokenAmount?.decimals ?? 0;
+          const tokenAmount = Math.abs(delta) / Math.pow(10, tokenDecimals);
+          const solAmount = Math.abs(solDelta) / 1e9;
+          const fmtAmount = (n: number) => n.toLocaleString("en-US", { maximumFractionDigits: 6 });
           await bot.api.sendMessage(f.id,
-            `👀 <b>WALLET TRADE ALERT</b>\\nTrader: <code>${target}</code>\\nAction: <b>${action}</b>\\nToken: <code>${mint}</code>\\n\\n<a href="https://solscan.io/tx/${sig}">View transaction</a>`,
+            `👀 <b>WALLET TRADE ALERT</b>\\nTrader: <code>${target}</code>\\nAction: <b>${action}</b>\\nToken: <b>${esc(tokenLabel)}</b>\\nToken amount: <b>${fmtAmount(tokenAmount)}</b>\\nSOL ${side === "buy" ? "spent" : "received"}: <b>${fmtAmount(solAmount)} SOL</b>\\n\\n<a href="https://solscan.io/tx/${sig}">View transaction</a>`,
             { parse_mode: "HTML", link_preview_options: { is_disabled: true } });
           continue;
         }
