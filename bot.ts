@@ -633,7 +633,8 @@ await db.query(`
     kind TEXT NOT NULL CHECK(kind IN ('snipe','limit')), side TEXT NOT NULL CHECK(side IN ('buy','sell')),
     value NUMERIC NOT NULL, target_price NUMERIC, status TEXT NOT NULL DEFAULT 'open',
     created_at TIMESTAMPTZ DEFAULT now(), executed_at TIMESTAMPTZ, error TEXT);
-  CREATE INDEX IF NOT EXISTS mx_orders_open_idx ON mx_orders(status,created_at);`);
+  CREATE INDEX IF NOT EXISTS mx_orders_open_idx ON mx_orders(status,created_at);
+  UPDATE mx_orders SET status='failed', error='Worker restarted during execution; verify transaction history before recreating this order' WHERE status='executing';`);
 await bot.api.setMyName("Mirror X").catch(() => {});
 await bot.api.setMyDescription("WELCOME TO MIRROR X\nSolana trading and copy trading\nYour wallet, your limits\nTap Start to begin")
   .catch(() => {});
