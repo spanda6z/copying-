@@ -246,6 +246,7 @@ async function trade(uid: string, side: "buy" | "sell", mint: string, value: num
     const [from, to] = side === "buy" ? [SOL, mint] : [mint, SOL];
     const slipBps = u.slip ? Math.round(Number(u.slip) * 100) : 100;
     let signature: string;
+    let priorityFeeLamports: number | null = null;
     if (!u.gas_level || u.gas_level === "auto") {
       // Preserve the existing managed Meta-Aggregator execution for Auto.
       const o = await jup(`order?inputMint=${from}&outputMint=${to}&amount=${amount}&taker=${walletPub}&slippageBps=${slipBps}`);
@@ -268,7 +269,9 @@ async function trade(uid: string, side: "buy" | "sell", mint: string, value: num
       const quote: any = await quoteRes.json();
       if (!quoteRes.ok || quote.error) throw new Error(quote.error ?? "Jupiter quote unavailable");
       const level = String(u.gas_level);
-      const feeCap = Math.max(1_000, Number(u.gas_max_lamports ?? 100_000));
+      const feeCap = Number(u.gas_max_lamports ?? 100_000);
+      if (!Number.isSafeInteger(feeCap) || feeCap < 1_000 || feeCap > 5_000_000)
+        throw new Error("Configured priority-fee cap is invalid. Reopen Gas settings and set 1,000–5,000,000 lamports.");
       const priority = level === "custom" ? feeCap : {
         priorityLevelWithMaxLamports: {
           priorityLevel: level === "veryHigh" ? "veryHigh" : level,
@@ -286,6 +289,9 @@ async function trade(uid: string, side: "buy" | "sell", mint: string, value: num
       const swap: any = await swapRes.json();
       if (!swapRes.ok || swap.error || !swap.swapTransaction)
         throw new Error(swap.error ?? swap.errorMessage ?? "Could not build priority-fee swap");
+      priorityFeeLamports = Number(swap.prioritizationFeeLamports ?? 0);
+      if (!Number.isSafeInteger(priorityFeeLamports) || priorityFeeLamports < 0)
+        throw new Error("Jupiter returned an invalid priority-fee estimate.");
       const tx = VersionedTransaction.deserialize(Buffer.from(swap.swapTransaction, "base64"));
       tx.sign([kp]);
       signature = await conn.sendRawTransaction(tx.serialize(), {
@@ -298,10 +304,11 @@ async function trade(uid: string, side: "buy" | "sell", mint: string, value: num
       if (confirmation.value.err)
         throw new Error("Swap transaction failed on-chain: " + JSON.stringify(confirmation.value.err));
     }
-    await db.query("INSERT INTO mx_trades(uid,side,mint,sig,sol,kind) VALUES($1,$2,$3,$4,$5,$6)",
-      [uid, side, mint, signature, side === "buy" ? value : 0, kind]);
+    await db.query("INSERT INTO mx_trades(uid,side,mint,sig,sol,kind,priority_fee_lamports) VALUES($1,$2,$3,$4,$5,$6,$7)",
+      [uid, side, mint, signature, side === "buy" ? value : 0, kind, priorityFeeLamports]);
     admin(`Trade: user ${uid} ${side} ${mint}\nhttps://solscan.io/tx/${signature}`);
-    return `✅ ${side.toUpperCase()} done: <a href="https://solscan.io/tx/${signature}">view</a>`;
+    const feeNote = priorityFeeLamports === null ? "" : `\\nPriority fee: ${priorityFeeLamports.toLocaleString("en-US")} lamports`;
+    return `✅ ${side.toUpperCase()} done${feeNote}: <a href="https://solscan.io/tx/${signature}">view</a>`;
   } finally { busy.delete(lockKey); }
 }
 
@@ -753,6 +760,7 @@ await db.query(`
     side TEXT, mint TEXT, sig TEXT, at TIMESTAMPTZ DEFAULT now());
   ALTER TABLE mx_trades ADD COLUMN IF NOT EXISTS sol NUMERIC DEFAULT 0;
   ALTER TABLE mx_trades ADD COLUMN IF NOT EXISTS kind TEXT DEFAULT 'manual';
+  ALTER TABLE mx_trades ADD COLUMN IF NOT EXISTS priority_fee_lamports BIGINT;
   CREATE TABLE IF NOT EXISTS mx_snapshots(uid BIGINT, day DATE, usd NUMERIC, PRIMARY KEY(uid, day));
   CREATE TABLE IF NOT EXISTS mx_watchlist(uid BIGINT, mint TEXT, created_at TIMESTAMPTZ DEFAULT now(), PRIMARY KEY(uid,mint));
   ALTER TABLE mx_users ADD COLUMN IF NOT EXISTS multi_enabled BOOLEAN DEFAULT false;
