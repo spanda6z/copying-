@@ -647,9 +647,17 @@ async function copy(sig: string, target: string) {
     if (!side) continue;
     const frac = side === "sell" ? Math.min(1, -delta / before) : 0;
     const followers = await q("SELECT u.* FROM mx_users u JOIN mx_traders t ON t.uid=u.id " +
-      "WHERE t.wallet=$1 AND u.copy AND u.pub IS NOT NULL AND u.pub<>$1", [target]);
+      "WHERE t.wallet=$1 AND u.pub IS NOT NULL AND u.pub<>$1", [target]);
     for (const f of followers) {
       try {
+        // Passive wallet tracking is independent of copy-trading being enabled.
+        if (!f.copy) {
+          const action = side === "buy" ? "🟢 BUY" : "🔴 SELL";
+          await bot.api.sendMessage(f.id,
+            `👀 <b>WALLET TRADE ALERT</b>\\nTrader: <code>${target}</code>\\nAction: <b>${action}</b>\\nToken: <code>${mint}</code>\\n\\n<a href="https://solscan.io/tx/${sig}">View transaction</a>`,
+            { parse_mode: "HTML", link_preview_options: { is_disabled: true } });
+          continue;
+        }
         if (side === "sell" && (await held(f.pub, mint)) === 0n) continue;
         if (f.mode === "manual") {
           const [s] = await q("INSERT INTO mx_signals(uid,side,mint,frac) VALUES($1,$2,$3,$4) RETURNING id",
@@ -678,7 +686,7 @@ async function watch() {
   for (;;) {
     await new Promise(r => setTimeout(r, 4000));
     try {
-      const rows = await q("SELECT DISTINCT t.wallet FROM mx_traders t JOIN mx_users u ON u.id=t.uid WHERE u.copy");
+      const rows = await q("SELECT DISTINCT wallet FROM mx_traders");
       const active = new Set<string>(rows.map(r => r.wallet));
       for (const t of seen.keys()) if (!active.has(t)) seen.delete(t);
       for (const t of active) {
