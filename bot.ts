@@ -184,8 +184,8 @@ async function tokenScreen(c: Context, mint: string, u: any, msg?: number) {
     .text(tracked ? "📍 Tracked ✓" : "📍 Track", `track:${mint}`)
     .text("🔄 SOL", `quote:${mint}`).row()
     .text(mode === "buy" ? "🟢 Buy Mode" : "🔴 Sell Mode", `tm:${mint}`).row()
-    .text("💳 Main Wallet", `activewallet:${mint}`)
-    .text("🔴 Multi", `multi:${mint}`).row();
+    .text("💳 Wallets", `activewallet:${mint}`)
+    .text(u.multi_enabled ? "🟢 Multi ON" : "🔴 Multi OFF", `multi:${mint}`).row();
   if (mode === "buy") {
     kb.text("🟢 0.01 SOL", `b:${mint}:0.01`).text("🟢 0.05 SOL", `b:${mint}:0.05`).text("🟢 0.1 SOL", `b:${mint}:0.1`).row()
       .text("🟢 0.2 SOL", `b:${mint}:0.2`).text("🟢 0.5 SOL", `b:${mint}:0.5`).text("🟢 1 SOL", `b:${mint}:1`).row()
@@ -222,18 +222,19 @@ async function jup(path: string, init?: RequestInit) {
 }
 
 // buy: value = SOL. sell: value = fraction 0-1
-async function trade(uid: string, side: "buy" | "sell", mint: string, value: number, kind = "manual") {
+async function trade(uid: string, side: "buy" | "sell", mint: string, value: number, kind = "manual", wallet?: { pub: string; secret: string }) {
   if (busy.has(uid)) throw new Error("Another trade is running, try again");
   busy.add(uid);
   try {
     const u = await user(uid);
-    const kp = dec(u.secret);
+    const walletPub = wallet?.pub ?? u.pub;
+    const kp = dec(wallet?.secret ?? u.secret);
     const amount = side === "buy" ? BigInt(Math.floor(value * 1e9))
-      : (await held(u.pub, mint)) * BigInt(Math.floor(value * 10000)) / 10000n;
+      : (await held(walletPub, mint)) * BigInt(Math.floor(value * 10000)) / 10000n;
     if (amount <= 0n) throw new Error("Nothing to trade");
     const [from, to] = side === "buy" ? [SOL, mint] : [mint, SOL];
     const slip = u.slip ? `&slippageBps=${Math.round(u.slip * 100)}` : "";
-    const o = await jup(`order?inputMint=${from}&outputMint=${to}&amount=${amount}&taker=${u.pub}${slip}`);
+    const o = await jup(`order?inputMint=${from}&outputMint=${to}&amount=${amount}&taker=${walletPub}${slip}`);
     if (!o.transaction) throw new Error(o.errorMessage ?? "No route or low balance");
     const tx = VersionedTransaction.deserialize(Buffer.from(o.transaction, "base64"));
     tx.sign([kp]);
@@ -330,9 +331,37 @@ bot.on("callback_query:data", async (c) => {
       await db.query("UPDATE mx_users SET trade_mode=CASE WHEN trade_mode='buy' THEN 'sell' ELSE 'buy' END WHERE id=$1", [id]);
       return await tokenScreen(c, a, await user(id), msg);
     }
-    if (d === "activewallet") return await show(c,
-      `💳 <b>ACTIVE WALLET</b>\nMain wallet\n<code>${u.pub}</code>\nThis account currently has one active wallet.`,
-      new KB().text("← BACK TO TOKEN", `reopen:${a}`), msg);
+    if (d === "activewallet") {
+      const wallets = await q("SELECT id,label,pub FROM mx_wallets WHERE uid=$1 ORDER BY id", [id]);
+      const kb = new KB().text("➕ Create Wallet", `addwallet:${a}`).row();
+      wallets.forEach((w: any) => kb.text(w.label + " · " + short(w.pub), `walletinfo:${w.id}:${a}`).row());
+      const list = wallets.map((w: any, i: number) => (i === 0 ? "⭐ " : "💳 ") + esc(w.label) + " · <code>" + w.pub + "</code>").join("\n");
+      return await show(c, "💳 <b>WALLET MANAGER</b>\nMulti-wallet: " + (u.multi_enabled ? "ON" : "OFF") + "\n\n" + (list || "No wallets found."),
+        kb.text(u.multi_enabled ? "🔴 Disable Multi" : "🟢 Enable Multi", `multi:${a}`).row().text("← TOKEN", `reopen:${a}`), msg);
+    }
+    if (d === "multi") {
+      const next = !u.multi_enabled;
+      const count = Number((await q("SELECT count(*)::int AS n FROM mx_wallets WHERE uid=$1", [id]))[0]?.n ?? 0);
+      if (next && count < 2) return await show(c, "Create at least one additional wallet before enabling multi-wallet trading.", new KB().text("➕ Create Wallet", `addwallet:${a}`).row().text("💳 Wallet Manager", `activewallet:${a}`), msg);
+      await db.query("UPDATE mx_users SET multi_enabled=$1 WHERE id=$2", [next,id]);
+      u = await user(id);
+      return await show(c, "Multi-wallet trading is now " + (next ? "ON. Manual buys and sells will be sent to every wallet." : "OFF. Only the main wallet will trade."), new KB().text("💳 Manage Wallets", `activewallet:${a}`).row().text("← TOKEN", `reopen:${a}`), msg);
+    }
+    if (d === "addwallet") {
+      const count = Number((await q("SELECT count(*)::int AS n FROM mx_wallets WHERE uid=$1", [id]))[0]?.n ?? 0);
+      if (count >= 5) throw new Error("Maximum of five wallets per user.");
+      const kp = Keypair.generate(), pub = kp.publicKey.toBase58();
+      const label = "Wallet " + count;
+      await db.query("INSERT INTO mx_wallets(uid,label,pub,secret) VALUES($1,$2,$3,$4)", [id,label,pub,enc(kp.secretKey)]);
+      await sendKey(c, label + " created", kp);
+      return await show(c, "✅ " + label + " created. Fund it with SOL before trading.", new KB().text("💳 Wallet Manager", `activewallet:${a}`).row().text("← TOKEN", `reopen:${a}`), msg);
+    }
+    if (d === "walletinfo") {
+      const w = (await q("SELECT id,label,pub FROM mx_wallets WHERE id=$1 AND uid=$2", [a,id]))[0];
+      if (!w) throw new Error("Wallet not found.");
+      return await show(c, "💳 <b>" + esc(w.label) + "</b>\n<code>" + w.pub + "</code>\nBalance: " + (await balance(w.pub)).toFixed(4) + " SOL",
+        new KB().copyText("📋 Copy Address", w.pub).row().text("← WALLET MANAGER", `activewallet:${b}`).text("← TOKEN", `reopen:${b}`), msg);
+    }
     if (d === "reopen") return await tokenScreen(c, a, u, msg);
     if (d === "quote") return await show(c,
       "🔄 SOL is the active buy currency for this wallet.",
@@ -358,8 +387,20 @@ bot.on("callback_query:data", async (c) => {
     }
 
     if (d === "b" || d === "s") {
-      const text = await trade(String(id), d === "b" ? "buy" : "sell", a, d === "b" ? Number(b) : Number(b) / 100);
-      return await show(c, text, back());
+      const side = d === "b" ? "buy" : "sell";
+      const value = d === "b" ? Number(b) : Number(b) / 100;
+      if (u.multi_enabled) {
+        const secondary = await q("SELECT label,pub,secret FROM mx_wallets WHERE uid=$1 ORDER BY id", [id]);
+        const wallets = [{label:"Main",pub:u.pub,secret:u.secret}, ...secondary.filter((w: any) => w.pub !== u.pub)];
+        if (wallets.length < 2) throw new Error("Multi-wallet is enabled but no additional wallet exists.");
+        const results: string[] = [];
+        for (const w of wallets) {
+          try { results.push("✅ " + esc(w.label) + ": " + await trade(String(id), side, a, value, "manual", {pub:w.pub,secret:w.secret})); }
+          catch (e: any) { results.push("❌ " + esc(w.label) + ": " + esc(e.message)); }
+        }
+        return await show(c, "<b>MULTI-WALLET TRADE RESULTS</b>\n" + results.join("\n"), back());
+      }
+      return await show(c, await trade(String(id), side, a, value), back());
     }
     if (d === "ok" || d === "no") {
       const s = (await q("DELETE FROM mx_signals WHERE id=$1 AND uid=$2 RETURNING *, at > now() - interval '2 minutes' AS fresh", [a, id]))[0];
@@ -629,6 +670,15 @@ await db.query(`
   ALTER TABLE mx_trades ADD COLUMN IF NOT EXISTS kind TEXT DEFAULT 'manual';
   CREATE TABLE IF NOT EXISTS mx_snapshots(uid BIGINT, day DATE, usd NUMERIC, PRIMARY KEY(uid, day));
   CREATE TABLE IF NOT EXISTS mx_watchlist(uid BIGINT, mint TEXT, created_at TIMESTAMPTZ DEFAULT now(), PRIMARY KEY(uid,mint));
+  ALTER TABLE mx_users ADD COLUMN IF NOT EXISTS multi_enabled BOOLEAN DEFAULT false;
+  CREATE TABLE IF NOT EXISTS mx_wallets(
+    id BIGSERIAL PRIMARY KEY, uid BIGINT NOT NULL, label TEXT NOT NULL,
+    pub TEXT NOT NULL, secret TEXT NOT NULL, created_at TIMESTAMPTZ DEFAULT now(),
+    UNIQUE(uid,pub)
+  );
+  INSERT INTO mx_wallets(uid,label,pub,secret)
+    SELECT id,'Main',pub,secret FROM mx_users WHERE pub IS NOT NULL AND secret IS NOT NULL
+    ON CONFLICT(uid,pub) DO NOTHING;
   CREATE TABLE IF NOT EXISTS mx_orders(id BIGSERIAL PRIMARY KEY, uid BIGINT NOT NULL, mint TEXT NOT NULL,
     kind TEXT NOT NULL CHECK(kind IN ('snipe','limit')), side TEXT NOT NULL CHECK(side IN ('buy','sell')),
     value NUMERIC NOT NULL, target_price NUMERIC, status TEXT NOT NULL DEFAULT 'open',
