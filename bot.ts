@@ -223,11 +223,22 @@ async function jup(path: string, init?: RequestInit) {
 
 // buy: value = SOL. sell: value = fraction 0-1
 async function trade(uid: string, side: "buy" | "sell", mint: string, value: number, kind = "manual", wallet?: { pub: string; secret: string }) {
-  if (busy.has(uid)) throw new Error("Another trade is running, try again");
-  busy.add(uid);
+  const u = await user(uid);
+  if (!wallet && u.multi_enabled) {
+    const secondary = await q("SELECT label,pub,secret FROM mx_wallets WHERE uid=$1 ORDER BY id", [uid]);
+    const wallets = [{label:"Main",pub:u.pub,secret:u.secret}, ...secondary.filter((w: any) => w.pub !== u.pub)];
+    const results: string[] = [];
+    for (const w of wallets) {
+      try { results.push("✅ " + esc(w.label) + ": " + await trade(uid, side, mint, value, kind, {pub:w.pub,secret:w.secret})); }
+      catch (e: any) { results.push("❌ " + esc(w.label) + ": " + esc(e.message)); }
+    }
+    return results.join("\n");
+  }
+  const walletPub = wallet?.pub ?? u.pub;
+  const lockKey = uid + ":" + walletPub;
+  if (busy.has(lockKey)) throw new Error("Another trade is running for this wallet, try again");
+  busy.add(lockKey);
   try {
-    const u = await user(uid);
-    const walletPub = wallet?.pub ?? u.pub;
     const kp = dec(wallet?.secret ?? u.secret);
     const amount = side === "buy" ? BigInt(Math.floor(value * 1e9))
       : (await held(walletPub, mint)) * BigInt(Math.floor(value * 10000)) / 10000n;
@@ -245,7 +256,7 @@ async function trade(uid: string, side: "buy" | "sell", mint: string, value: num
       [uid, side, mint, res.signature, side === "buy" ? value : 0, kind]);
     admin(`Trade: user ${uid} ${side} ${mint}\nhttps://solscan.io/tx/${res.signature}`);
     return `✅ ${side.toUpperCase()} done: <a href="https://solscan.io/tx/${res.signature}">view</a>`;
-  } finally { busy.delete(uid); }
+  } finally { busy.delete(lockKey); }
 }
 
 // ---------- start ----------
