@@ -670,13 +670,14 @@ async function copy(sig: string, target: string) {
             : pair?.quoteToken?.address === mint ? pair.quoteToken : null;
           const tokenName = String(tokenInfo?.name ?? "Unknown token");
           const tokenSymbol = String(tokenInfo?.symbol ?? "TOKEN");
-          const priceSol = Number(pair?.priceNative ?? 0);
+          if (!solPrice) await refreshPrice();
+          const priceSol = solPrice > 0 ? Number(pair?.priceUsd ?? 0) / solPrice : 0;
           const [position] = await q(
             `INSERT INTO mx_tracker_positions(uid,wallet,mint,token_name,token_symbol,qty,cost_sol,realized_sol,last_price_sol)
              VALUES($1,$2,$3,$4,$5,0,0,0,$6)
              ON CONFLICT(uid,wallet,mint) DO UPDATE SET token_name=EXCLUDED.token_name,
              token_symbol=EXCLUDED.token_symbol,last_price_sol=EXCLUDED.last_price_sol,updated_at=now()
-             RETURNING qty,cost_sol,realized_sol`,
+             RETURNING qty,cost_sol,realized_sol,message_id`,
             [f.id,target,mint,tokenName,tokenSymbol,priceSol]);
           let qty = Number(position.qty), cost = Number(position.cost_sol), realized = Number(position.realized_sol);
           if (side === "buy") { qty += tokenAmount; cost += solAmount; }
@@ -686,15 +687,24 @@ async function copy(sig: string, target: string) {
             realized += tokenAmount > 0 ? solAmount * matched / tokenAmount - removedCost : 0;
             qty -= matched; cost -= removedCost;
           }
-          await db.query(`UPDATE mx_tracker_positions SET qty=$4,cost_sol=$5,realized_sol=$6,last_price_sol=$7,updated_at=now()
-            WHERE uid=$1 AND wallet=$2 AND mint=$3`, [f.id,target,mint,qty,cost,realized,priceSol]);
+          await db.query(`UPDATE mx_tracker_positions SET qty=$4,cost_sol=$5,realized_sol=$6,last_price_sol=$7,last_sig=$8,last_action=$9,updated_at=now()
+            WHERE uid=$1 AND wallet=$2 AND mint=$3`, [f.id,target,mint,qty,cost,realized,priceSol,sig,side]);
           const valueSol = qty * priceSol, unrealized = valueSol - cost, total = realized + unrealized;
           const fmt = (n: number) => n.toLocaleString("en-US", { maximumFractionDigits: 6 });
           const pct = cost > 0 ? unrealized / cost * 100 : 0;
           const action = side === "buy" ? "🟢 BUY" : "🔴 SELL";
-          await bot.api.sendMessage(f.id,
-            `<b>📊 MIRROR X · LIVE POSITION</b>\\n<b>${esc(tokenName)} (${esc(tokenSymbol)})</b> · ${action}\\nTrader: <code>${target}</code>\\n\\n<b>Current position</b>\\nTokens: <b>${fmt(qty)}</b>\\nPosition value: <b>${fmt(valueSol)} SOL</b>\\nCost basis: <b>${fmt(cost)} SOL</b>\\nUnrealized PnL: <b>${unrealized >= 0 ? "+" : ""}${fmt(unrealized)} SOL (${pct.toFixed(2)}%)</b>\\nRealized PnL: <b>${realized >= 0 ? "+" : ""}${fmt(realized)} SOL</b>\\nTotal tracked PnL: <b>${total >= 0 ? "+" : ""}${fmt(total)} SOL</b>\\n\\n<a href="https://solscan.io/tx/${sig}">View transaction</a>`,
-            { parse_mode: "HTML", link_preview_options: { is_disabled: true } });
+          const cardText = `<b>📊 MIRROR X · LIVE POSITION</b>\\n<b>${esc(tokenName)} (${esc(tokenSymbol)})</b> · ${action}\\nTrader: <code>${target}</code>\\n\\n<b>Current position</b>\\nTokens: <b>${fmt(qty)}</b>\\nPosition value: <b>${fmt(valueSol)} SOL</b>\\nCost basis: <b>${fmt(cost)} SOL</b>\\nUnrealized PnL: <b>${unrealized >= 0 ? "+" : ""}${fmt(unrealized)} SOL (${pct.toFixed(2)}%)</b>\\nRealized PnL: <b>${realized >= 0 ? "+" : ""}${fmt(realized)} SOL</b>\\nTotal tracked PnL: <b>${total >= 0 ? "+" : ""}${fmt(total)} SOL</b>\\n\\n<a href="https://solscan.io/tx/${sig}">View transaction</a>`;
+          const cardOpts = { parse_mode: "HTML" as const, link_preview_options: { is_disabled: true } };
+          if (position.message_id) {
+            await bot.api.editMessageText(f.id, Number(position.message_id), cardText, cardOpts)
+              .catch(async () => {
+                const sent = await bot.api.sendMessage(f.id, cardText, cardOpts);
+                await db.query("UPDATE mx_tracker_positions SET message_id=$4 WHERE uid=$1 AND wallet=$2 AND mint=$3", [f.id,target,mint,sent.message_id]);
+              });
+          } else {
+            const sent = await bot.api.sendMessage(f.id, cardText, cardOpts);
+            await db.query("UPDATE mx_tracker_positions SET message_id=$4 WHERE uid=$1 AND wallet=$2 AND mint=$3", [f.id,target,mint,sent.message_id]);
+          }
         }
         if (!f.copy) continue;
         if (side === "sell" && (await held(f.pub, mint)) === 0n) continue;
@@ -717,6 +727,40 @@ async function copy(sig: string, target: string) {
         await bot.api.sendMessage(f.id, `Copy ${side} skipped: ${e.message}`).catch(() => {});
       }
     }
+  }
+}
+
+async function trackerPriceLoop() {
+  for (;;) {
+    await new Promise(r => setTimeout(r, 60_000));
+    try {
+      if (!solPrice) await refreshPrice();
+      if (!solPrice) continue;
+      const positions = await q("SELECT * FROM mx_tracker_positions WHERE qty > 0 AND message_id IS NOT NULL");
+      for (const p of positions) {
+        try {
+          const response = await fetch(`https://api.dexscreener.com/token-pairs/v1/solana/${p.mint}`);
+          if (!response.ok) continue;
+          const pairs: any[] = await response.json();
+          const pair = (pairs ?? []).filter((x: any) =>
+            (x?.baseToken?.address === p.mint || x?.quoteToken?.address === p.mint) &&
+            Number(x?.priceUsd ?? 0) > 0
+          ).sort((a: any,b: any) => Number(b?.liquidity?.usd ?? 0)-Number(a?.liquidity?.usd ?? 0))[0];
+          if (!pair) continue;
+          const priceSol = Number(pair.priceUsd) / solPrice;
+          await db.query("UPDATE mx_tracker_positions SET last_price_sol=$4,updated_at=now() WHERE uid=$1 AND wallet=$2 AND mint=$3",
+            [p.uid,p.wallet,p.mint,priceSol]);
+          const qty=Number(p.qty), cost=Number(p.cost_sol), realized=Number(p.realized_sol);
+          const value=qty*priceSol, unrealized=value-cost, total=realized+unrealized;
+          const fmt=(n:number)=>n.toLocaleString("en-US",{maximumFractionDigits:6});
+          const pct=cost>0?unrealized/cost*100:0;
+          const action=p.last_action==="sell"?"🔴 SELL":"🟢 BUY";
+          const cardText=`<b>📊 MIRROR X · LIVE POSITION</b>\\n<b>${esc(p.token_name ?? "Unknown token")} (${esc(p.token_symbol ?? "TOKEN")})</b> · ${action}\\nTrader: <code>${p.wallet}</code>\\n\\n<b>Current position</b>\\nTokens: <b>${fmt(qty)}</b>\\nPosition value: <b>${fmt(value)} SOL</b>\\nCost basis: <b>${fmt(cost)} SOL</b>\\nUnrealized PnL: <b>${unrealized>=0?"+":""}${fmt(unrealized)} SOL (${pct.toFixed(2)}%)</b>\\nRealized PnL: <b>${realized>=0?"+":""}${fmt(realized)} SOL</b>\\nTotal tracked PnL: <b>${total>=0?"+":""}${fmt(total)} SOL</b>\\n\\n<a href="https://solscan.io/tx/${p.last_sig}">View latest transaction</a>\\n<i>Price refreshed ${new Date().toISOString().slice(11,19)} UTC</i>`;
+          await bot.api.editMessageText(p.uid,Number(p.message_id),cardText,
+            {parse_mode:"HTML",link_preview_options:{is_disabled:true}});
+        } catch(e:any) { console.error("Tracker price refresh:",p.mint,e.message); }
+      }
+    } catch(e) { console.error("Tracker price loop:",e); }
   }
 }
 
@@ -806,9 +850,13 @@ await db.query(`
     uid BIGINT NOT NULL, wallet TEXT NOT NULL, mint TEXT NOT NULL,
     token_name TEXT, token_symbol TEXT, qty NUMERIC NOT NULL DEFAULT 0,
     cost_sol NUMERIC NOT NULL DEFAULT 0, realized_sol NUMERIC NOT NULL DEFAULT 0,
-    last_price_sol NUMERIC NOT NULL DEFAULT 0, updated_at TIMESTAMPTZ DEFAULT now(),
+    last_price_sol NUMERIC NOT NULL DEFAULT 0, message_id BIGINT, last_sig TEXT, last_action TEXT, updated_at TIMESTAMPTZ DEFAULT now(),
+    
     PRIMARY KEY(uid,wallet,mint)
   );
+  ALTER TABLE mx_tracker_positions ADD COLUMN IF NOT EXISTS message_id BIGINT;
+  ALTER TABLE mx_tracker_positions ADD COLUMN IF NOT EXISTS last_sig TEXT;
+  ALTER TABLE mx_tracker_positions ADD COLUMN IF NOT EXISTS last_action TEXT;
   CREATE TABLE IF NOT EXISTS mx_signals(id SERIAL PRIMARY KEY, uid BIGINT, side TEXT,
     mint TEXT, frac NUMERIC, at TIMESTAMPTZ DEFAULT now());
   CREATE TABLE IF NOT EXISTS mx_trades(id SERIAL PRIMARY KEY, uid BIGINT,
@@ -838,6 +886,7 @@ await bot.api.setMyDescription("WELCOME TO MIRROR X\nSolana trading and copy tra
   .catch(() => {});
 bot.catch((e) => console.error(e.error));
 watch().catch(console.error);
+trackerPriceLoop().catch(console.error);
 orderLoop().catch(console.error);
 refreshPrice();
 setInterval(refreshPrice, 60_000);
