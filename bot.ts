@@ -67,8 +67,17 @@ async function show(c: Context, text: string, kb: KB, msg?: number) {
 let solPrice = 0;
 async function refreshPrice() {
   try {
-    const r: any = await (await fetch(`https://api.jup.ag/price/v2?ids=${SOL}`)).json();
-    solPrice = Number(r.data?.[SOL]?.price ?? solPrice);
+    const response = await fetch(`https://api.dexscreener.com/token-pairs/v1/solana/${SOL}`);
+    if (!response.ok) throw new Error(`SOL price HTTP ${response.status}`);
+    const pairs: any[] = await response.json();
+    const pair = (pairs ?? []).filter((p: any) =>
+      p?.baseToken?.address === SOL && Number(p?.priceUsd ?? 0) > 0
+    ).sort((a: any, b: any) =>
+      Number(b?.liquidity?.usd ?? 0) - Number(a?.liquidity?.usd ?? 0)
+    )[0];
+    const nextPrice = Number(pair?.priceUsd ?? 0);
+    if (!(nextPrice > 0 && Number.isFinite(nextPrice))) throw new Error("SOL/USD price unavailable from DexScreener");
+    solPrice = nextPrice;
   } catch (e) { console.error("Price fetch failed:", e); }
 }
 async function portfolioValue(pub: string) {
