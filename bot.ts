@@ -654,8 +654,8 @@ async function copy(sig: string, target: string) {
       try {
         const txTime = Number(tx.blockTime ?? 0) * 1000;
         if (!txTime || txTime < new Date(f.tracking_started_at).getTime()) continue;
-        // Track positions only from transactions after this follower added the wallet.
-        if (!f.copy) {
+        // Track positions for every follower, regardless of Auto/Manual copy mode.
+        {
           const tokenDecimals = [...(tx.meta!.preTokenBalances ?? []), ...(tx.meta!.postTokenBalances ?? [])]
             .find((b: any) => b.mint === mint && b.owner === target)?.uiTokenAmount?.decimals ?? 0;
           const tokenAmount = Math.abs(delta) / Math.pow(10, tokenDecimals);
@@ -695,8 +695,8 @@ async function copy(sig: string, target: string) {
           await bot.api.sendMessage(f.id,
             `<b>📊 MIRROR X · LIVE POSITION</b>\\n<b>${esc(tokenName)} (${esc(tokenSymbol)})</b> · ${action}\\nTrader: <code>${target}</code>\\n\\n<b>Current position</b>\\nTokens: <b>${fmt(qty)}</b>\\nPosition value: <b>${fmt(valueSol)} SOL</b>\\nCost basis: <b>${fmt(cost)} SOL</b>\\nUnrealized PnL: <b>${unrealized >= 0 ? "+" : ""}${fmt(unrealized)} SOL (${pct.toFixed(2)}%)</b>\\nRealized PnL: <b>${realized >= 0 ? "+" : ""}${fmt(realized)} SOL</b>\\nTotal tracked PnL: <b>${total >= 0 ? "+" : ""}${fmt(total)} SOL</b>\\n\\n<a href="https://solscan.io/tx/${sig}">View transaction</a>`,
             { parse_mode: "HTML", link_preview_options: { is_disabled: true } });
-          continue;
         }
+        if (!f.copy) continue;
         if (side === "sell" && (await held(f.pub, mint)) === 0n) continue;
         if (f.mode === "manual") {
           const [s] = await q("INSERT INTO mx_signals(uid,side,mint,frac) VALUES($1,$2,$3,$4) RETURNING id",
